@@ -6,9 +6,10 @@ A desktop application that combines static analysis (Semgrep, Trivy, Gitleaks, C
 LLM-assisted triage to reduce manual review effort for security findings.
 Supports multiple LLM backends (Ollama, OpenAI, Anthropic Claude, Google Gemini, DeepSeek),
 multiple independent project databases, configurable scan workflows, versioned prompt templates,
-and evaluation metrics comparing LLM verdicts against manual ground truth across multiple prompt versions.
+multi-model ensemble voting, and evaluation metrics comparing LLM verdicts against manual ground truth
+across multiple prompt versions.
 
-Built with Java 21, JavaFX 21, and SQLite.
+Built with Java 17, JavaFX 21, and SQLite.
 
 ---
 
@@ -37,7 +38,7 @@ You also need the scanners you want to use (Semgrep, Trivy, etc.).
 
 | Tool | Version | Install |
 |------|---------|---------|
-| Java | 21+ | https://adoptium.net |
+| Java | 17+ | https://adoptium.net |
 | Maven | 3.8+ | https://maven.apache.org |
 | Semgrep | Latest | `pip install semgrep` |
 | Trivy | Latest | https://trivy.dev |
@@ -149,9 +150,9 @@ Click **Triage** to run an LLM triage pass on a filtered subset of findings.
 
 **Triage Config** — select a prompt template, enter a run name, and optionally set a repos base path if the prompt uses `{{source_context}}`.
 
-**Resume support** — triage is crash-safe and version-aware. If a run is interrupted and restarted with the same run name (and force re-triage unchecked), only findings not yet triaged with that prompt version are processed. Running v2 after v1 (or v1 after v2) resumes correctly for each version independently — results are stored and checked per finding per version.
+**Resume support** — triage is crash-safe and version-aware. If a run is interrupted and restarted with the same run name (and force re-triage unchecked), only findings not yet triaged with that prompt version **and model** are processed. Multiple models can triage the same findings independently, enabling ensemble experiments.
 
-**Force re-triage** — when checked, existing results for the selected prompt version are deleted before the run (other versions are unaffected).
+**Force re-triage** — when checked, existing results for the selected prompt version are deleted before the run (other versions and models are unaffected).
 
 Results appear in the right panel as they are processed. Double-click any row for full reasoning, remediation, and code snippet.
 
@@ -160,7 +161,31 @@ Click **Triage Results** for a read-only view of all saved LLM results across ev
 Filter by version or repository using the dropdowns. Double-click any row for full details.
 Use this view to compare what different prompt versions decided for the same findings without re-running anything.
 
-### Step 9 — Workflows (optional)
+### Step 9 — Ensemble Voting
+Click **Ensemble** to combine verdicts from multiple LLM voters and find the best performing combination.
+
+**Voters** — a voter is a `(model, prompt_version)` pair. Tick the voters to include from the list of models and prompt versions that have results.
+
+**Auto-close level** — set the safe auto-close confidence threshold; findings the ensemble is confident are FPs can be automatically closed without manual review.
+
+**Run** — the analysis runs on a background thread. Only findings that every selected voter has triaged are compared (complete cases).
+
+**Methods:**
+
+| Method | Description |
+|--------|-------------|
+| Always-FP baseline | Predicts every finding as FP — benchmark only |
+| Single voters | Each voter scored individually |
+| Majority vote | Ties break to REVIEW |
+| Weighted vote | Weight = ln((K-1) × balanced_accuracy / (1 − balanced_accuracy)); equal weights if all zero |
+| Bayes vote | Supervised Dawid-Skene with Laplace smoothing |
+| Stacking | Class-balanced multinomial logistic regression on one-hot votes |
+
+All trained methods use **stratified 5-fold cross-validation (seed 42)** — trained methods never see the finding they predict. Results are ranked by **MCC** (Matthews Correlation Coefficient), not accuracy, since on this data a naive always-FP classifier reaches ~93% accuracy.
+
+**Export Report** — writes `report.html` (self-contained with inline SVG, light/dark), `predictions.csv` (out-of-fold verdict + FP score per finding), and `summary.json` into a timestamped folder and opens the HTML automatically.
+
+### Step 10 — Workflows (optional)
 Click **Workflows** to define and run automated pipelines combining scan, filter, sample, triage, and report steps.
 Each step is configurable (scanner type, ruleset, sample size, model, run name).
 Steps can be reordered by dragging. The workflow indicator in the sidebar shows when a workflow is running.
@@ -176,12 +201,12 @@ Double-click the JSON preview panel to open an expanded view.
 { "type": "scan",   "scanner": "sonarqube", "sonar_url": "http://localhost:9000", "sonar_token": "..." }
 { "type": "filter", "condition": "severity >= WARNING" }
 { "type": "sample", "size": "1000" }
-{ "type": "triage", "model": "qwen3:8b", "run_name": "My Run" }  // uses active provider
+{ "type": "triage", "model": "qwen3:8b", "run_name": "My Run" }
 { "type": "score" }
 { "type": "report" }
 ```
 
-### Step 10 — Evaluate
+### Step 11 — Evaluate
 Click **Evaluate**, select a run, click **Load Results**.
 
 **Confusion matrix** — rows = manual verdict, columns = LLM verdict.
@@ -205,10 +230,13 @@ Click **Evaluate**, select a run, click **Load Results**.
 | Strategy | `TriageStrategy` — swap LLM backend without changing pipeline |
 | Adapter | `ScannerAdapter` — uniform interface for all five scanners |
 | Factory | `ScannerFactory`, `WorkflowStepFactory` — create correct adapter/stage from config |
-| Repository | `FindingRepository`, `LlmResultRepository`, `PromptTemplateRepository`, etc. — abstracts all DB access |
+| Repository | `FindingRepository`, `LlmResultRepository`, `EnsembleDataReader`, etc. — abstracts all DB access |
 | Chain of Responsibility | `PipelineStage` — scan → filter → sample → triage → score → report |
 | Observer | `PipelineObserver` — progress events to logger and UI |
 | Singleton | `AppContext`, `SQLiteConnection` — single shared instance per project session |
+| Decorator | `CachingFindingRepository` — per-repository in-memory cache over the SQLite implementation |
+| Composite | Filter expression AST — complex filter rules built from simple predicates |
+| Command | `AssignVerdictCommand` + `CommandHistory` — undo stack (cap 50) for manual reviews |
 
 ---
 
@@ -217,28 +245,33 @@ Click **Evaluate**, select a run, click **Load Results**.
 ```
 src/main/java/com/vulntriage/
 ├── app/          Application entry point and AppContext
-├── config/       AppConfig, ScanConfig
+├── config/       AppConfig, ScanConfig, GlobalPrefs, ThemeColors
 ├── domain/       Entity classes (Finding, LlmResult, PromptTemplate, EvaluationRun, ...) and enums
-├── evaluation/   ConfusionMatrix, MetricsCalculator, EvaluationReport
+├── ensemble/     Multi-model voting engine — Methods, CrossValidation, EnsembleAnalysis,
+│                 ClassificationMetrics, Statistics, AutoClosePolicy, EnsembleReportWriter
+├── evaluation/   ConfusionMatrix, MetricsCalculator, EvaluationReport, RiskScorer
 ├── event/        Observer pattern (PipelineEvent, PipelineObserver)
 ├── experiment/   Standalone experiment runners (context window study, etc.)
 ├── export/       HtmlReportExporter (multi-version), JsonExporter, CsvExporter
 ├── filter/       Filter expression parser and rule engine
 ├── normaliser/   FindingNormaliser, DuplicateDetector
 ├── pipeline/     PipelineOrchestrator, WorkflowParser, WorkflowStepFactory, stage chain
-├── repository/   Repository interfaces + SQLite implementations
-├── sampling/     StratifiedSampler
-├── scanner/      ScannerAdapter, SemgrepAdapter, TrivyAdapter, GitleaksAdapter, CodeQLAdapter, SonarQubeAdapter, ScannerFactory
-├── triage/       TriageStrategy, OllamaTriageStrategy, CloudTriageStrategy (OpenAI/Anthropic/Gemini/DeepSeek), MockTriageStrategy, PromptBuilder, LlmProvider
+├── repository/   Repository interfaces + SQLite implementations (incl. EnsembleDataReader)
+├── sampling/     StratifiedSampler (seeded, reproducible)
+├── scanner/      ScannerAdapter, SemgrepAdapter, TrivyAdapter, GitleaksAdapter,
+│                 CodeQLAdapter, SonarQubeAdapter, ScannerFactory
+├── triage/       TriageStrategy, OllamaTriageStrategy, CloudTriageStrategy, MockTriageStrategy,
+│                 PromptBuilder, SourcePathResolver
 └── ui/           JavaFX screens
     ├── dashboard/    Summary statistics with per-scanner breakdown
+    ├── ensemble/     Multi-model ensemble voting screen
     ├── findings/     Filterable findings browser with double-click popup
     ├── prompts/      Versioned prompt template editor with navigation guard
-    ├── repository/   Repository management
+    ├── repository/   Repository management with GitHub clone support
     ├── review/       Manual review with scanner badge (keyboard-driven)
     ├── triage/       Triage (active runner) + Triage Results (read-only viewer)
     ├── workflow/     Workflow builder and runner
-    ├── evaluation/   Metrics, confusion matrix, multi-version comparison, and per-scanner breakdown
+    ├── evaluation/   Metrics, confusion matrix, multi-version comparison, scanner breakdown
     └── settings/     LLM provider and application settings
 ```
 
@@ -250,12 +283,12 @@ src/main/java/com/vulntriage/
 mvn test
 ```
 
-Tests cover all backend layers: evaluation metrics, CVSS scoring, caching decorator, Command pattern/undo, parallel scan coordinator, pipeline integration, scanners, triage, filter rules, sampling, workflow, and repository. UI is tested manually by running the app.
+276 tests covering all backend layers: evaluation metrics, CVSS scoring, ensemble methods and cross-validation, caching decorator, Command pattern/undo, parallel scan coordinator, pipeline integration, scanners, triage, filter rules, sampling, workflow, repository, and source path resolution. UI is tested manually by running the app.
 
 ---
 
-## Author
+## Authors
 
-**Mahesh Nair** — Cybersecurity BSc Thesis 2026
+**Mahesh Nair · Zeynep Zirek** — Cybersecurity BSc Thesis 2026
 
 Supervisors: Prof. Francesco La Rosa · Prof. Pierluigi Dell'Acqua
