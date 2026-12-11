@@ -713,6 +713,7 @@ public class TargetedTriageView {
                         llmResult.setRemediation    (result.getRemediation());
                         llmResult.setModelUsed      (strategy.getModelName());
                         llmResult.setPromptVersion  (promptVersion);
+                        llmResult.setVerdictProbs   (result.getVerdictProbs());
                         llmResult.setCreatedAt      (LocalDateTime.now());
                         ctx.llmRepo().save(llmResult);
 

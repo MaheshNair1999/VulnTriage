@@ -116,6 +116,34 @@ class LlmResultRepositoryTest {
     }
 
     @Test
+    void verdictProbabilities_areStoredAndReadBack() {
+        LlmResult with = result("qwen3:8b", "v1.0", Verdict.TP);
+        with.setVerdictProbs(new double[] {0.9, 0.08, 0.02});
+        llmRepo.save(with);
+        llmRepo.save(result("llama3.1:8b", "v1.0", Verdict.FP));   // recorded without probabilities
+
+        double[] back = llmRepo.findByFindingIdPromptVersionAndModel(findingId, "v1.0", "qwen3:8b")
+            .orElseThrow().getVerdictProbs();
+        assertArrayEquals(new double[] {0.9, 0.08, 0.02}, back, 1e-9);
+        assertNull(llmRepo.findByFindingIdPromptVersionAndModel(findingId, "v1.0", "llama3.1:8b")
+            .orElseThrow().getVerdictProbs(), "older / cloud results simply have no probabilities");
+    }
+
+    @Test
+    void encodeDecodeProbs_roundTripAndRejectGarbage() {
+        assertEquals("0.912000,0.080000,0.008000", LlmResult.encodeProbs(new double[] {0.912, 0.08, 0.008}));
+        assertArrayEquals(new double[] {0.5, 0.25, 0.25}, LlmResult.decodeProbs("0.5, 0.25,0.25"), 0);
+        assertNull(LlmResult.encodeProbs(null));
+        assertNull(LlmResult.encodeProbs(new double[] {0.5, 0.5}), "needs one value per verdict");
+        assertNull(LlmResult.encodeProbs(new double[] {Double.NaN, 0.5, 0.5}));
+        assertNull(LlmResult.decodeProbs(null));
+        assertNull(LlmResult.decodeProbs(""));
+        assertNull(LlmResult.decodeProbs("a,b,c"));
+        assertNull(LlmResult.decodeProbs("0.5,0.5"));
+        assertNull(LlmResult.decodeProbs("-1,1,1"));
+    }
+
+    @Test
     void deleteByModel_leavesOtherModelsAndVersions() {
         llmRepo.save(result("qwen3:8b",    "v2.0", Verdict.TP));
         llmRepo.save(result("llama3.1:8b", "v2.0", Verdict.FP));

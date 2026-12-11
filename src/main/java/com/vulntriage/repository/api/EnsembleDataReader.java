@@ -11,9 +11,17 @@ import java.util.Map;
  */
 public interface EnsembleDataReader extends AutoCloseable {
 
-    /** One stored LLM verdict (one row of llm_results). Verdict is the raw stored text. */
+    /**
+     * One stored LLM verdict (one row of llm_results). Verdict is the raw stored text; {@code probs}
+     * is the stored token-probability text ({@code "tp,fp,review"}) or null when not recorded.
+     */
     record VoteRow(long resultId, long findingId, String model, String promptVersion,
-                   String verdict, int confidence) {}
+                   String verdict, int confidence, String probs) {
+        public VoteRow(long resultId, long findingId, String model, String promptVersion,
+                       String verdict, int confidence) {
+            this(resultId, findingId, model, promptVersion, verdict, confidence, null);
+        }
+    }
 
     /** One manual review. Rows must be returned oldest first (by id) so the latest wins. */
     record TruthRow(long reviewId, long findingId, String verdict) {}

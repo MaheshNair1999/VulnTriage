@@ -34,7 +34,7 @@ class EnsembleApplierTest {
 
     private static EnsembleAnalysis.Result analyse(List<VoteRow> v) {
         EnsembleDataset d = EnsembleDataset.build(v, truths, Map.of(), x -> true, false);
-        return EnsembleAnalysis.run(d, new EnsembleAnalysis.Options(5, 42, 0, 100));
+        return EnsembleAnalysis.run(d, new EnsembleAnalysis.Options(5, 42, 0.1, 100));
     }
 
     @Test
@@ -54,7 +54,7 @@ class EnsembleApplierTest {
     @Test
     void apply_labelledGetOutOfFoldPrediction_unlabelledGetFittedPrediction() {
         EnsembleAnalysis.Result r = analyse(votes);
-        String method = "Stacking (logistic regression)";
+        String method = Methods.CORRELATION_AWARE;
         List<EnsembleSample> candidates = EnsembleDataset.completeVoteSamples(votes, r.dataset().voters(), Map.of());
         List<EnsembleApplier.Applied> applied = EnsembleApplier.apply(r, method, candidates);
         assertEquals(200, applied.size());
@@ -76,7 +76,7 @@ class EnsembleApplierTest {
         assertEquals(mr.metrics().mcc(), ClassificationMetrics.of(t, p).mcc(), 1e-12);
 
         // Unlabelled: prediction of the method fitted on all labelled findings
-        Methods.StackingVote fitted = new Methods.StackingVote();
+        Methods.CorrelationAwareVote fitted = new Methods.CorrelationAwareVote();
         fitted.fit(r.dataset().samples());
         for (EnsembleApplier.Applied a : applied) {
             if (a.labelled()) continue;
@@ -84,6 +84,37 @@ class EnsembleApplierTest {
             assertArrayEquals(fitted.predict(s).scores(), a.scores(), 1e-12);
         }
         assertEquals(80, applied.stream().filter(a -> !a.labelled()).count());
+    }
+
+    @Test
+    void apply_softVote_scoresOnlyFindingsThatHaveTokenProbabilities() {
+        // 100 labelled findings with probabilities, plus 30 unreviewed ones: 20 with, 10 without
+        Random rnd = new Random(5);
+        List<VoteRow> v = new ArrayList<>();
+        List<TruthRow> t = new ArrayList<>();
+        long rid = 1;
+        for (long id = 1; id <= 130; id++) {
+            boolean tp = rnd.nextDouble() < 0.3;
+            if (id <= 100) t.add(new TruthRow(id, id, tp ? "TP" : "FP"));
+            boolean noProbs = id > 120;
+            String good = tp ? "0.80,0.15,0.05" : "0.15,0.80,0.05";
+            String noisy = rnd.nextBoolean() ? "0.99,0.005,0.005" : "0.005,0.99,0.005";
+            v.add(new VoteRow(rid++, id, "a:8b", "v1.0", tp ? "TP" : "FP", 80, noProbs ? null : good));
+            v.add(new VoteRow(rid++, id, "b:14b", "v1.0", rnd.nextBoolean() ? "TP" : "FP", 80, noProbs ? null : noisy));
+        }
+        EnsembleDataset d = EnsembleDataset.build(v, t, Map.of(), x -> true, false);
+        assertTrue(d.hasProbabilities(), "every labelled finding has probabilities");
+        EnsembleAnalysis.Result r = EnsembleAnalysis.run(d, new EnsembleAnalysis.Options(5, 42, 0.1, 100));
+        List<EnsembleSample> candidates = EnsembleDataset.completeVoteSamples(v, d.voters(), Map.of());
+        assertEquals(130, candidates.size());
+
+        List<EnsembleApplier.Applied> applied = EnsembleApplier.apply(r, Methods.SOFT_VOTE, candidates);
+        assertEquals(120, applied.size(), "the 10 findings without token probabilities are skipped");
+        assertTrue(applied.stream().noneMatch(a -> a.findingId() > 120));
+        assertEquals(100, applied.stream().filter(EnsembleApplier.Applied::labelled).count());
+
+        // the hard-vote method needs no probabilities and covers all 130
+        assertEquals(130, EnsembleApplier.apply(r, Methods.CORRELATION_AWARE, candidates).size());
     }
 
     @Test
@@ -99,7 +130,7 @@ class EnsembleApplierTest {
         List<VoteRow> v = new ArrayList<>(votes);
         long rid = 100_000;
         for (long id = 1; id <= 200; id++)
-            v.add(new VoteRow(rid++, id, "ensemble/stacking(a:8b@v1.0 + b:14b@v1.0)", EnsembleApplier.PROMPT_VERSION, "TP", 90));
+            v.add(new VoteRow(rid++, id, "ensemble/correlation(a:8b@v1.0 + b:14b@v1.0)", EnsembleApplier.PROMPT_VERSION, "TP", 90));
         EnsembleDataset d = EnsembleDataset.build(v, truths, Map.of(), x -> true, false);
         assertEquals(List.of(new Voter("a:8b", "v1.0"), new Voter("b:14b", "v1.0")), d.voters());
         assertTrue(d.availableVoters().stream().noneMatch(x -> x.promptVersion().equals("ensemble")));
@@ -108,16 +139,16 @@ class EnsembleApplierTest {
     @Test
     void modelName_reasoningAndConfidence() {
         List<Voter> voters = List.of(new Voter("qwen3:4b", "v1.0"), new Voter("qwen3:14b", "v1.0"));
-        assertEquals("ensemble/stacking(qwen3:4b@v1.0 + qwen3:14b@v1.0)",
-            EnsembleApplier.modelName("Stacking (logistic regression)", voters));
-        assertEquals("ensemble/weighted(qwen3:4b@v1.0 + qwen3:14b@v1.0)",
-            EnsembleApplier.modelName("Weighted vote", voters));
+        assertEquals("ensemble/correlation(qwen3:4b@v1.0 + qwen3:14b@v1.0)",
+            EnsembleApplier.modelName(Methods.CORRELATION_AWARE, voters));
+        assertEquals("ensemble/soft(qwen3:4b@v1.0 + qwen3:14b@v1.0)",
+            EnsembleApplier.modelName(Methods.SOFT_VOTE, voters));
 
         EnsembleApplier.Applied a = new EnsembleApplier.Applied(7, TP, new double[] {0.62, 0.30, 0.08},
             new Verdict[] {TP, FP}, false, "netbox", "SEMGREP");
         assertEquals(62, a.confidence());
         assertEquals(0.62, a.tpScore(), 1e-12);
-        String text = EnsembleApplier.reasoning(a, voters, "Stacking (logistic regression)", 682);
+        String text = EnsembleApplier.reasoning(a, voters, Methods.CORRELATION_AWARE, 682);
         assertTrue(text.startsWith("TP score 0.62 (for ranking, not a probability)."), text);
         assertTrue(text.contains("qwen3:4b@v1.0 = TP, qwen3:14b@v1.0 = FP"), text);
         assertTrue(text.contains("682 manually labelled"), text);

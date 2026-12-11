@@ -166,6 +166,7 @@ public class TriageStage extends AbstractPipelineStage {
                     llmResult.setRemediation    (result.getRemediation());
                     llmResult.setModelUsed      (strategy.getModelName());
                     llmResult.setPromptVersion  (result.getPromptVersion());
+                    llmResult.setVerdictProbs   (result.getVerdictProbs());
                     writeQueue.put(llmResult);
 
                 } catch (InterruptedException ie) {

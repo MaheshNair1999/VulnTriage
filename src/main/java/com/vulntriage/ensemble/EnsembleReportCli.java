@@ -35,7 +35,7 @@ public final class EnsembleReportCli {
         "  --voters <list>      exact voters as model@prompt, comma separated (overrides --models/--prompt)",
         "  --folds <n>          cross-validation folds (default 5)",
         "  --seed <n>           random seed (default 42)",
-        "  --max-tp-loss <x>    share of training TPs auto-close may dismiss, 0..1 (default 0)",
+        "  --max-tp-loss <x>    auto-close risk: max chance of dismissing a real TP, 0..1 (default 0.1)",
         "  --bootstrap <n>      bootstrap resamples for confidence intervals (default 1000)",
         "  --include-mock       also use results produced by the mock strategy",
         "  --list               only list the models/prompts found in the database",
@@ -186,7 +186,7 @@ public final class EnsembleReportCli {
         Set<Voter> voters = new LinkedHashSet<>();
         int folds = 5;
         long seed = 42L;
-        double maxTpLoss = 0.0;
+        double maxTpLoss = 0.1;
         int bootstrap = 1000;
         boolean includeMock;
         boolean list;

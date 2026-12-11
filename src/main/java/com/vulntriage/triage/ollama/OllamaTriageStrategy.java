@@ -91,6 +91,7 @@ public class OllamaTriageStrategy implements TriageStrategy {
             try {
                 String rawResponse = client.generate(prompt, TIMEOUT_SECONDS);
                 TriageResult result = responseParser.parse(rawResponse, promptVersion);
+                result.setVerdictProbs(client.takeVerdictProbs());
                 log.debug("Triage success (attempt {}): finding={}, verdict={}, confidence={}",
                     attempt, finding.getId(), result.getVerdict(), result.getConfidence());
                 return result;

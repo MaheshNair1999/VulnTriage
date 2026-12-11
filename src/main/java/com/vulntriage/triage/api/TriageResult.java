@@ -12,6 +12,7 @@ public class TriageResult {
     private String  reasoning;
     private String  remediation;
     private String  promptVersion; // track which prompt version was used
+    private double[] verdictProbs; // real model probability per verdict (TP, FP, REVIEW) or null
 
     public TriageResult() {}
 
@@ -36,6 +37,13 @@ public class TriageResult {
 
     public String  getRemediation()          { return remediation; }
     public void    setRemediation(String r)  { this.remediation = r; }
+
+    /**
+     * The model's own probability for each verdict, indexed by {@code Verdict.ordinal()} (TP, FP,
+     * REVIEW), read from token log-probabilities. Null when the provider does not give them.
+     */
+    public double[] getVerdictProbs()            { return verdictProbs; }
+    public void     setVerdictProbs(double[] p)  { this.verdictProbs = p; }
 
     public String  getPromptVersion()            { return promptVersion; }
     public void    setPromptVersion(String v)    { this.promptVersion = v; }

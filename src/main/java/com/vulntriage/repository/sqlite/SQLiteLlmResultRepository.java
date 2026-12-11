@@ -23,8 +23,8 @@ public class SQLiteLlmResultRepository implements LlmResultRepository {
         String sql = """
             INSERT INTO llm_results
               (finding_id, evaluation_run_id, llm_verdict, confidence,
-               reasoning, remediation, model_used, prompt_version, created_at)
-            VALUES (?,?,?,?,?,?,?,?,?)
+               reasoning, remediation, model_used, prompt_version, created_at, verdict_probs)
+            VALUES (?,?,?,?,?,?,?,?,?,?)
             """;
         try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
             ps.setLong  (1, r.getFindingId());
@@ -36,6 +36,7 @@ public class SQLiteLlmResultRepository implements LlmResultRepository {
             ps.setString(7, r.getModelUsed());
             ps.setString(8, r.getPromptVersion());
             ps.setString(9, LocalDateTime.now().toString());
+            ps.setString(10, LlmResult.encodeProbs(r.getVerdictProbs()));
             ps.executeUpdate();
             try (ResultSet keys = ps.getGeneratedKeys()) {
                 if (keys.next()) r.setId(keys.getLong(1));
@@ -242,6 +243,7 @@ public class SQLiteLlmResultRepository implements LlmResultRepository {
         r.setPromptVersion   (rs.getString("prompt_version"));
         String ca = rs.getString("created_at");
         if (ca != null) r.setCreatedAt(LocalDateTime.parse(ca));
+        r.setVerdictProbs(LlmResult.decodeProbs(rs.getString("verdict_probs")));
         return r;
     }
 }

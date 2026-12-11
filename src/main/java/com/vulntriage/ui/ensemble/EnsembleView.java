@@ -45,8 +45,9 @@ import static com.vulntriage.config.ThemeColors.*;
 public class EnsembleView {
 
     private static final String[] TP_LOSS_LABELS = {
-        "No real TP may be auto-closed", "Allow 1% of real TPs", "Allow 5% of real TPs"};
-    private static final double[] TP_LOSS_VALUES = {0.0, 0.01, 0.05};
+        "Up to 5% risk of closing a real TP", "Up to 10% risk", "Up to 20% risk"};
+    private static final double[] TP_LOSS_VALUES = {0.05, 0.10, 0.20};
+    private static final int DEFAULT_TP_LOSS = 1;
 
     private static final double CHART_WIDTH = 380;
     private static final double LABEL_WIDTH = 240;
@@ -153,13 +154,14 @@ public class EnsembleView {
         coverageLabel = new Label();
         coverageLabel.setStyle("-fx-font-size: 12px; -fx-font-weight: bold; -fx-text-fill: " + TEXT + ";");
 
-        Label lossLabel = new Label("Safe auto-close:");
+        Label lossLabel = new Label("Safe auto-close risk:");
         lossLabel.setStyle("-fx-font-size: 12px; -fx-text-fill: " + DIM + ";");
         tpLossBox = new ComboBox<>();
         tpLossBox.getItems().addAll(TP_LOSS_LABELS);
-        tpLossBox.getSelectionModel().selectFirst();
+        tpLossBox.getSelectionModel().select(DEFAULT_TP_LOSS);
         tpLossBox.setStyle("-fx-font-size: 12px;");
-        Label lossHelp = new Label("how many real TPs a method may dismiss when it closes false positives on its own");
+        Label lossHelp = new Label("conformal limit on the chance that a real TP gets auto-closed as a false positive "
+            + "(needs enough reviewed TPs to promise a small risk)");
         lossHelp.setStyle("-fx-font-size: 11px; -fx-text-fill: " + MUTED + ";");
         HBox lossRow = new HBox(10, lossLabel, tpLossBox, lossHelp);
         lossRow.setAlignment(Pos.CENTER_LEFT);
@@ -247,6 +249,9 @@ public class EnsembleView {
         coverageLabel.setText(d.samples().size() + " labelled findings were triaged by all " + sel.size()
             + " ticked models  (" + d.classCount(Verdict.FP) + " FP · " + d.classCount(Verdict.TP) + " TP · "
             + d.classCount(Verdict.REVIEW) + " REVIEW)");
+        coverageLabel.setText(coverageLabel.getText() + "  ·  token probabilities for "
+            + d.samplesWithProbs() + " of them"
+            + (d.hasProbabilities() ? " (soft vote available)" : " (soft vote needs them for all)"));
         runBtn.setDisable(d.samples().size() < 10);
         if (d.samples().size() < 10) {
             coverageLabel.setText(coverageLabel.getText()
@@ -523,30 +528,63 @@ public class EnsembleView {
 
     private Node weightsCard(EnsembleAnalysis.Result r) {
         VBox card = card();
-        card.getChildren().add(sectionTitle("How much each model is trusted"));
+        card.getChildren().add(sectionTitle("The models and how they relate"));
+        List<Voter> voters = r.dataset().voters();
+
         GridPane g = new GridPane();
         g.setHgap(24);
         g.setVgap(6);
-        String[] headers = {"Model @ prompt", "Balanced accuracy", "Weighted-vote weight"};
-        for (int c = 0; c < headers.length; c++) {
-            Label h = new Label(headers[c]);
+        boolean soft = r.softTrust() != null;
+        List<String> headers = new ArrayList<>(List.of("Model @ prompt", "Balanced accuracy"));
+        if (soft) headers.add("Soft-vote trust");
+        for (int c = 0; c < headers.size(); c++) {
+            Label h = new Label(headers.get(c));
             h.setStyle("-fx-font-size: 11px; -fx-font-weight: bold; -fx-text-fill: " + MUTED + ";");
             g.add(h, c, 0);
         }
-        List<Voter> voters = r.dataset().voters();
         for (int j = 0; j < voters.size(); j++) {
             g.add(cell(voters.get(j).id(), false), 0, j + 1);
             g.add(cell(f3(r.voterBalancedAccuracy().get(j)), true), 1, j + 1);
-            g.add(cell(f3(r.weightedVoteWeights()[j]), true), 2, j + 1);
+            if (soft) g.add(cell(f3(r.softTrust()[j]), true), 2, j + 1);
         }
         card.getChildren().add(g);
-        if (r.weightedVoteFellBack()) {
-            Label n = new Label("No model beats chance on balanced accuracy, so the weighted vote gives every model "
-                + "the same weight (it equals the majority vote).");
-            n.setWrapText(true);
-            n.setStyle("-fx-font-size: 11px; -fx-text-fill: " + MUTED + ";");
-            card.getChildren().add(n);
+
+        Label note = new Label(soft
+            ? "Soft-vote trust is the weight the calibrated soft vote gives each model's token probabilities "
+                + "(0 = ignored; an equal share is " + f3(1.0 / voters.size()) + ")."
+            : "Calibrated soft vote is not available: " + r.dataset().samplesWithProbs() + " of "
+                + r.dataset().samples().size() + " findings have token probabilities from every model. "
+                + "Triage with Ollama records them automatically; re-run the models to enable it.");
+        note.setWrapText(true);
+        note.setStyle("-fx-font-size: 11px; -fx-text-fill: " + MUTED + ";");
+        card.getChildren().add(note);
+
+        Label pairTitle = new Label("Do the models make the same mistakes?");
+        pairTitle.setStyle("-fx-font-size: 12px; -fx-font-weight: bold; -fx-text-fill: " + TEXT + "; -fx-padding: 8 0 0 0;");
+        Label pairHelp = new Label("Agreement: how often two models give the same verdict. Error correlation: "
+            + "near 1 = they repeat each other's mistakes (little to gain from combining them); near 0 = "
+            + "independent mistakes, which an ensemble can exploit.");
+        pairHelp.setWrapText(true);
+        pairHelp.setStyle("-fx-font-size: 11px; -fx-text-fill: " + MUTED + ";");
+        GridPane pg = new GridPane();
+        pg.setHgap(24);
+        pg.setVgap(6);
+        String[] ph = {"Model A", "Model B", "Agreement", "Error correlation"};
+        for (int c = 0; c < ph.length; c++) {
+            Label h = new Label(ph[c]);
+            h.setStyle("-fx-font-size: 11px; -fx-font-weight: bold; -fx-text-fill: " + MUTED + ";");
+            pg.add(h, c, 0);
         }
+        int row = 1;
+        for (int a = 0; a < voters.size(); a++)
+            for (int b = a + 1; b < voters.size(); b++) {
+                pg.add(cell(voters.get(a).id(), false), 0, row);
+                pg.add(cell(voters.get(b).id(), false), 1, row);
+                pg.add(cell(pct(r.voterAgreement()[a][b]), true), 2, row);
+                pg.add(cell(f3(r.voterErrorCorrelation()[a][b]), true), 3, row);
+                row++;
+            }
+        card.getChildren().addAll(pairTitle, pairHelp, pg);
         return card;
     }
 
@@ -585,7 +623,7 @@ public class EnsembleView {
     /** One row of the "most likely real issues" list. */
     private record PriorityRow(EnsembleApplier.Applied applied, Finding finding) {}
 
-    private record ApplyOutcome(String modelName, String runName, int saved, int labelled,
+    private record ApplyOutcome(String modelName, String runName, int saved, int labelled, int skipped,
                                 Map<Verdict, Integer> counts, List<PriorityRow> top) {}
 
     private Node applyCard(EnsembleAnalysis.Result r) {
@@ -623,6 +661,13 @@ public class EnsembleView {
                 ? "reliably better than " + r.bestSingleName() + "."
                 : "not proven better than " + r.bestSingleName()
                     + " yet; use the combined verdicts as a second opinion and the TP score as a ranking."));
+            if (m.spec().needsProbabilities()) {
+                long withProbs = candidates.stream().filter(EnsembleSample::hasProbs).count();
+                if (withProbs < candidates.size()) {
+                    methodNote.setText(methodNote.getText() + "  " + (candidates.size() - withProbs)
+                        + " findings have no token probabilities from every model and will be skipped.");
+                }
+            }
             methodNote.setStyle("-fx-font-size: 12px; -fx-text-fill: " + (better ? GREEN_DIM : AMBER_DIM) + ";");
         };
         methodBox.valueProperty().addListener((o, a, b) -> updateNote.run());
@@ -709,7 +754,8 @@ public class EnsembleView {
                         .thenComparingLong(EnsembleApplier.Applied::findingId))
                     .limit(25)
                     .forEach(a -> top.add(new PriorityRow(a, ctx.findingRepo().findById(a.findingId()).orElse(null))));
-                return new ApplyOutcome(modelName, runName, applied.size(), labelled, counts, top);
+                return new ApplyOutcome(modelName, runName, applied.size(), labelled,
+                    candidates.size() - applied.size(), counts, top);
             }
         };
         bar.progressProperty().bind(task.progressProperty());
@@ -733,7 +779,8 @@ public class EnsembleView {
         area.getChildren().clear();
         Label done = new Label("✓ Saved " + o.saved() + " combined verdicts as \"" + o.modelName() + "\"  —  "
             + o.counts().getOrDefault(Verdict.TP, 0) + " TP · " + o.counts().getOrDefault(Verdict.FP, 0) + " FP · "
-            + o.counts().getOrDefault(Verdict.REVIEW, 0) + " REVIEW.  Evaluation run: \"" + o.runName() + "\".");
+            + o.counts().getOrDefault(Verdict.REVIEW, 0) + " REVIEW.  Evaluation run: \"" + o.runName() + "\"."
+            + (o.skipped() > 0 ? "  " + o.skipped() + " findings skipped (no token probabilities)." : ""));
         done.setWrapText(true);
         done.setStyle("-fx-font-size: 12px; -fx-font-weight: bold; -fx-text-fill: " + GREEN_DIM + ";");
         area.getChildren().add(done);

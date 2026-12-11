@@ -1,5 +1,6 @@
 package com.vulntriage.ensemble;
 
+import com.vulntriage.domain.LlmResult;
 import com.vulntriage.domain.enums.Verdict;
 import com.vulntriage.repository.api.EnsembleDataReader.FindingInfo;
 import com.vulntriage.repository.api.EnsembleDataReader.TruthRow;
@@ -54,6 +55,21 @@ public final class EnsembleDataset {
 
     /** For each selected voter: how many labelled findings it has a verdict for. */
     public Map<Voter, Integer> labelledCoverage() { return labelledCoverage; }
+
+    /** Complete cases for which every voter's token probabilities were recorded. */
+    public int samplesWithProbs() {
+        int n = 0;
+        for (EnsembleSample s : samples) if (s.hasProbs()) n++;
+        return n;
+    }
+
+    /**
+     * True when soft voting is possible: there are samples and every one has token probabilities
+     * from every voter. (All-or-nothing keeps every method on exactly the same findings.)
+     */
+    public boolean hasProbabilities() {
+        return !samples.isEmpty() && samplesWithProbs() == samples.size();
+    }
 
     /** Findings with a valid manual label. */
     public int labelledFindings() { return labelledFindings; }
@@ -116,18 +132,23 @@ public final class EnsembleDataset {
                 long id = e.getKey();
                 Verdict[] vs = new Verdict[voters.size()];
                 int[] conf = new int[voters.size()];
+                double[][] probs = new double[voters.size()][];
                 boolean complete = true;
+                boolean allProbs = true;
                 for (int i = 0; i < voters.size(); i++) {
                     VoteRow r = byVoter.get(voters.get(i)).get(id);
                     if (r == null) { complete = false; break; }
                     vs[i] = parseVerdict(r.verdict()).orElseThrow();
                     conf[i] = r.confidence();
+                    probs[i] = LlmResult.decodeProbs(r.probs());
+                    if (probs[i] == null) allProbs = false;
                 }
                 if (!complete) { excluded++; continue; }
                 FindingInfo fi = info.get(id);
                 samples.add(new EnsembleSample(id, e.getValue(), vs, conf,
                     fi != null && fi.source() != null ? fi.source() : "",
-                    fi != null && fi.repository() != null ? fi.repository() : ""));
+                    fi != null && fi.repository() != null ? fi.repository() : "",
+                    allProbs ? probs : null));
             }
         }
 
@@ -154,18 +175,23 @@ public final class EnsembleDataset {
         for (Long id : new TreeSet<>(byVoter.get(voters.get(0)).keySet())) {
             Verdict[] vs = new Verdict[voters.size()];
             int[] conf = new int[voters.size()];
+            double[][] probs = new double[voters.size()][];
             boolean complete = true;
+            boolean allProbs = true;
             for (int i = 0; i < voters.size(); i++) {
                 VoteRow r = byVoter.get(voters.get(i)).get(id);
                 if (r == null) { complete = false; break; }
                 vs[i] = parseVerdict(r.verdict()).orElseThrow();
                 conf[i] = r.confidence();
+                probs[i] = LlmResult.decodeProbs(r.probs());
+                if (probs[i] == null) allProbs = false;
             }
             if (!complete) continue;
             FindingInfo fi = info.get(id);
             out.add(new EnsembleSample(id, null, vs, conf,
                 fi != null && fi.source() != null ? fi.source() : "",
-                fi != null && fi.repository() != null ? fi.repository() : ""));
+                fi != null && fi.repository() != null ? fi.repository() : "",
+                allProbs ? probs : null));
         }
         return out;
     }

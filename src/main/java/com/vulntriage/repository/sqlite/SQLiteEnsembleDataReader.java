@@ -57,19 +57,22 @@ public class SQLiteEnsembleDataReader implements EnsembleDataReader {
 
     @Override
     public List<VoteRow> readVotes() {
+        // Databases created before token probabilities were recorded have no verdict_probs column
+        String probsColumn = columnExists("llm_results", "verdict_probs") ? "l.verdict_probs" : "NULL";
         String sql = """
-            SELECT l.id, l.finding_id, l.model_used, l.prompt_version, l.llm_verdict, l.confidence
+            SELECT l.id, l.finding_id, l.model_used, l.prompt_version, l.llm_verdict, l.confidence,
+                   %s
             FROM llm_results l
             JOIN findings f ON f.id = l.finding_id
             ORDER BY l.id
-            """;
+            """.formatted(probsColumn);
         List<VoteRow> rows = new ArrayList<>();
         synchronized (conn) {
             try (PreparedStatement ps = conn.prepareStatement(sql);
                  ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     rows.add(new VoteRow(rs.getLong(1), rs.getLong(2), rs.getString(3), rs.getString(4),
-                        rs.getString(5), rs.getInt(6)));
+                        rs.getString(5), rs.getInt(6), rs.getString(7)));
                 }
             } catch (SQLException e) {
                 throw new IllegalStateException("Failed to read LLM results: " + e.getMessage(), e);
@@ -134,6 +137,18 @@ public class SQLiteEnsembleDataReader implements EnsembleDataReader {
             if (!tableExists(t)) {
                 close();
                 throw new IllegalArgumentException("Not a VulnTriage project database (missing table '" + t + "')");
+            }
+        }
+    }
+
+    private boolean columnExists(String table, String column) {
+        synchronized (conn) {
+            try (PreparedStatement ps = conn.prepareStatement("PRAGMA table_info(" + table + ")");
+                 ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) if (column.equalsIgnoreCase(rs.getString("name"))) return true;
+                return false;
+            } catch (SQLException e) {
+                throw new IllegalStateException("Cannot read database schema: " + e.getMessage(), e);
             }
         }
     }

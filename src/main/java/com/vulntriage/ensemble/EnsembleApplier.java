@@ -36,8 +36,8 @@ public final class EnsembleApplier {
 
         /**
          * The method's TP score (0..1). Use it to <b>rank</b> findings (higher = more likely a real
-         * vulnerability); it is not a calibrated probability — stacking, for example, gives the rare TP
-         * class extra weight on purpose.
+         * vulnerability); it is not a calibrated probability: the methods give the rare TP class
+         * extra weight on purpose.
          */
         public double tpScore() { return scores[Verdict.TP.ordinal()]; }
 
@@ -47,7 +47,7 @@ public final class EnsembleApplier {
         }
     }
 
-    /** Stored model name, e.g. {@code ensemble/stacking(qwen3:4b@v1.0 + qwen3:14b@v1.0)}. */
+    /** Stored model name, e.g. {@code ensemble/correlation(qwen3:4b@v1.0 + qwen3:14b@v1.0)}. */
     public static String modelName(String methodName, List<Voter> voters) {
         StringJoiner j = new StringJoiner(" + ", "ensemble/" + shortName(methodName) + "(", ")");
         for (Voter v : voters) j.add(v.model() + "@" + v.promptVersion());
@@ -56,10 +56,8 @@ public final class EnsembleApplier {
 
     static String shortName(String methodName) {
         String n = methodName.toLowerCase(Locale.ROOT);
-        if (n.startsWith("majority")) return "majority";
-        if (n.startsWith("weighted")) return "weighted";
-        if (n.startsWith("bayes")) return "bayes";
-        if (n.startsWith("stacking")) return "stacking";
+        if (n.startsWith("correlation")) return "correlation";
+        if (n.startsWith("calibrated soft") || n.startsWith("soft")) return "soft";
         return n.replaceAll("[^a-z0-9]+", "-");
     }
 
@@ -67,7 +65,8 @@ public final class EnsembleApplier {
      * @param result     an analysis of the same voters (its CV predictions are reused for labelled findings)
      * @param methodName name of an ENSEMBLE method in {@code result}
      * @param candidates findings with a vote from every voter, in the same voter order
-     *                   (see {@link EnsembleDataset#completeVoteSamples})
+     *                   (see {@link EnsembleDataset#completeVoteSamples}); for methods that need token
+     *                   probabilities, findings without them are skipped
      */
     public static List<Applied> apply(EnsembleAnalysis.Result result, String methodName,
                                       List<EnsembleSample> candidates) {
@@ -76,6 +75,10 @@ public final class EnsembleApplier {
             throw new IllegalArgumentException(methodName + " is not an ensemble method");
         }
         int voterCount = result.dataset().voters().size();
+        if (mr.spec().needsProbabilities()) {
+            // soft voting reads token probabilities: findings without them cannot be scored
+            candidates = candidates.stream().filter(EnsembleSample::hasProbs).toList();
+        }
 
         Map<Long, Integer> labelledIndex = new HashMap<>();
         List<EnsembleSample> labelled = result.dataset().samples();

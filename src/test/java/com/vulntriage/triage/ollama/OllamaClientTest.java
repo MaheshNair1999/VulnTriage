@@ -34,6 +34,21 @@ class OllamaClientTest {
     }
 
     @Test
+    void requestBody_asksForTokenProbabilitiesUnlessDisabled() {
+        ObjectNode on = client.buildRequestBody("hello", true);
+        assertTrue(on.path("logprobs").asBoolean());
+        assertTrue(on.path("top_logprobs").asInt() >= 3, "TP, FP and REVIEW candidates must fit");
+        ObjectNode off = client.buildRequestBody("hello", false);
+        assertFalse(off.has("logprobs"));
+        assertFalse(off.has("top_logprobs"));
+    }
+
+    @Test
+    void takeVerdictProbs_isEmptyWithoutACall() {
+        assertNull(client.takeVerdictProbs());
+    }
+
+    @Test
     void estimateTokens_roughlyCharsOverThreePointFive() {
         assertEquals(0, OllamaClient.estimateTokens(null));
         assertEquals(1000, OllamaClient.estimateTokens("x".repeat(3500)));

@@ -14,6 +14,36 @@ final class TestData {
         return new EnsembleSample(id, truth, votes, new int[votes.length], "SEMGREP", "repo");
     }
 
+    /** A sample whose voters also report real token probabilities ({@code probs[voter][TP, FP, REVIEW]}). */
+    static EnsembleSample probSample(long id, Verdict truth, double[][] probs, Verdict... votes) {
+        return new EnsembleSample(id, truth, votes, new int[votes.length], "SEMGREP", "repo", probs);
+    }
+
+    /** Probabilities that put {@code p} on {@code v} and split the rest evenly. */
+    static double[] confident(Verdict v, double p) {
+        double[] out = new double[Verdict.values().length];
+        java.util.Arrays.fill(out, (1 - p) / (out.length - 1));
+        out[v.ordinal()] = p;
+        return out;
+    }
+
+    /**
+     * Synthetic data with token probabilities: voter 0 is informative (its probability tracks
+     * the truth), voter 1 is confidently wrong about half the time, whatever the truth is.
+     */
+    static EnsembleDataset syntheticWithProbs(int n, long seed) {
+        java.util.Random rnd = new java.util.Random(seed);
+        List<EnsembleSample> samples = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            Verdict truth = rnd.nextDouble() < 0.75 ? Verdict.FP : Verdict.TP;
+            Verdict good = rnd.nextDouble() < 0.85 ? truth : (truth == Verdict.TP ? Verdict.FP : Verdict.TP);
+            Verdict noisy = rnd.nextBoolean() ? Verdict.TP : Verdict.FP;
+            double[][] probs = {confident(good, 0.8), confident(noisy, 0.999)};
+            samples.add(probSample(i + 1, truth, probs, good, noisy));
+        }
+        return EnsembleDataset.of(voters(2), samples);
+    }
+
     static List<Voter> voters(int n) {
         List<Voter> v = new ArrayList<>();
         for (int i = 0; i < n; i++) v.add(new Voter("m" + i + ":" + (i + 1) + "b", "v1.0"));

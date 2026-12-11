@@ -34,11 +34,24 @@ public class OllamaClient {
     static final int    RESPONSE_TOKEN_RESERVE = 512;
     static final int    SEED                   = 42;
     static final String KEEP_ALIVE             = "5m";
+    /**
+     * Ask Ollama for token log-probabilities so the real probability of each verdict can be stored
+     * (used by the ensemble's soft voting). Turn off with -Dvulntriage.ollama.logprobs=false.
+     */
+    static final boolean LOGPROBS              = Boolean.parseBoolean(
+        System.getProperty("vulntriage.ollama.logprobs", "true"));
+    /** Alternatives requested per token; the verdict token needs the TP / FP / REVIEW candidates. */
+    static final int    TOP_LOGPROBS           = 10;
 
     private final String     baseUrl;
     private final String     model;
     private final HttpClient http;
     private final ObjectMapper mapper;
+
+    /** Verdict probabilities of the last generate() call on this thread (see takeVerdictProbs). */
+    private final ThreadLocal<double[]> lastVerdictProbs = new ThreadLocal<>();
+    /** Set once a server rejects logprobs, so later calls skip them instead of failing twice. */
+    private volatile boolean logprobsUnsupported = false;
 
     public OllamaClient(String baseUrl, String model) {
         this.baseUrl = baseUrl;
@@ -66,20 +79,23 @@ public class OllamaClient {
                     model, estTokens, NUM_CTX);
             }
 
-            String requestBody = mapper.writeValueAsString(buildRequestBody(prompt));
-
-            HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(baseUrl + "/api/generate"))
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(requestBody))
-                .timeout(Duration.ofSeconds(timeoutSeconds))
-                .build();
+            lastVerdictProbs.remove();
+            boolean withLogprobs = LOGPROBS && !logprobsUnsupported;
 
             log.debug("Sending prompt to Ollama (model={}), length={} chars",
                 model, prompt.length());
 
-            HttpResponse<String> response = http.send(
-                request, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> response = send(prompt, withLogprobs, timeoutSeconds);
+
+            if (withLogprobs && response.statusCode() != 200
+                    && (response.statusCode() == 400 || response.body().toLowerCase().contains("logprob"))) {
+                // Older servers or models may refuse logprobs: remember it and retry without them,
+                // so triage itself never depends on this optional extra.
+                log.warn("Ollama rejected logprobs for model {} (HTTP {}); continuing without token "
+                    + "probabilities: {}", model, response.statusCode(), response.body());
+                logprobsUnsupported = true;
+                response = send(prompt, false, timeoutSeconds);
+            }
 
             if (response.statusCode() != 200) {
                 throw new TriageException(
@@ -90,6 +106,11 @@ public class OllamaClient {
             // Ollama wraps the response in { "response": "...", "done": true, ... }
             JsonNode root = mapper.readTree(response.body());
             String text = root.path("response").asText("");
+            try {
+                lastVerdictProbs.set(OllamaLogprobs.verdictProbabilities(root.path("logprobs")));
+            } catch (RuntimeException e) {
+                log.debug("Could not read token probabilities: {}", e.getMessage());
+            }
 
             if (text.isBlank()) {
                 throw new TriageException(
@@ -114,6 +135,30 @@ public class OllamaClient {
         }
     }
 
+    private HttpResponse<String> send(String prompt, boolean withLogprobs, int timeoutSeconds)
+            throws java.io.IOException, InterruptedException {
+        String requestBody = mapper.writeValueAsString(buildRequestBody(prompt, withLogprobs));
+        HttpRequest request = HttpRequest.newBuilder()
+            .uri(URI.create(baseUrl + "/api/generate"))
+            .header("Content-Type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofString(requestBody))
+            .timeout(Duration.ofSeconds(timeoutSeconds))
+            .build();
+        return http.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    /**
+     * The model's own probability for each verdict (TP, FP, REVIEW) for the last
+     * {@link #generate} call on this thread, then cleared; null if Ollama did not return usable
+     * token probabilities. Kept separate from generate() so existing callers and test stubs that
+     * only return text keep working.
+     */
+    public double[] takeVerdictProbs() {
+        double[] p = lastVerdictProbs.get();
+        lastVerdictProbs.remove();
+        return p;
+    }
+
     /**
      * Builds the /api/generate request body. Package-private for tests.
      *
@@ -128,11 +173,19 @@ public class OllamaClient {
      * </ul>
      */
     ObjectNode buildRequestBody(String prompt) {
+        return buildRequestBody(prompt, LOGPROBS);
+    }
+
+    ObjectNode buildRequestBody(String prompt, boolean withLogprobs) {
         ObjectNode body = mapper.createObjectNode();
         body.put("model",      model);
         body.put("prompt",     prompt);
         body.put("stream",     false);   // get full response at once, not streamed tokens
         body.put("keep_alive", KEEP_ALIVE);
+        if (withLogprobs) {
+            body.put("logprobs",     true);
+            body.put("top_logprobs", TOP_LOGPROBS);
+        }
 
         ObjectNode options = mapper.createObjectNode();
         options.put("num_ctx",     NUM_CTX);

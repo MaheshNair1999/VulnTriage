@@ -17,22 +17,24 @@ public final class EnsembleAnalysis {
 
     private EnsembleAnalysis() {}
 
+    /** {@code maxTpLoss} is the conformal risk target of safe auto-close (see {@link AutoClosePolicy}). */
     public record Options(int folds, long seed, double maxTpLoss, int bootstrapResamples) {
-        public static Options defaults() { return new Options(5, 42L, 0.0, 1000); }
+        public static Options defaults() { return new Options(5, 42L, 0.10, 1000); }
     }
 
     public record MethodResult(MethodSpec spec, Prediction[] predictions, boolean[] closed,
                                ClassificationMetrics metrics, double[] macroF1Ci, double[] mccCi,
                                int fpClosed, int tpClosed, int reviewClosed,
-                               double pValueVsBestSingle, double[] mccDiffVsBestSingle) {
+                               double pValueVsBestSingle, double[] mccDiffVsBestSingle,
+                               int calibrationTps) {
 
         public int totalClosed() { return fpClosed + tpClosed + reviewClosed; }
     }
 
     public record Result(EnsembleDataset dataset, Options options, int effectiveFolds,
                          List<MethodResult> methods, String bestSingleName,
-                         List<Double> voterBalancedAccuracy, double[] weightedVoteWeights,
-                         boolean weightedVoteFellBack) {
+                         List<Double> voterBalancedAccuracy, double[][] voterAgreement,
+                         double[][] voterErrorCorrelation, double[] softTrust) {
 
         public MethodResult method(String name) {
             for (MethodResult m : methods) if (m.spec().name().equals(name)) return m;
@@ -67,11 +69,12 @@ public final class EnsembleAnalysis {
         List<Verdict> truth = new ArrayList<>();
         for (EnsembleSample s : samples) truth.add(s.truth());
 
-        List<MethodSpec> specs = Methods.all(data.voters());
+        List<MethodSpec> specs = Methods.all(data.voters(), data.hasProbabilities());
         List<CrossValidation.Outcome> outcomes = new ArrayList<>();
         List<ClassificationMetrics> metrics = new ArrayList<>();
         for (MethodSpec spec : specs) {
-            CrossValidation.Outcome o = CrossValidation.run(spec, samples, assignment, folds, opt.maxTpLoss());
+            CrossValidation.Outcome o = CrossValidation.run(spec, samples, assignment, folds, opt.maxTpLoss(),
+                opt.seed());
             outcomes.add(o);
             metrics.add(ClassificationMetrics.of(truth, verdicts(o.predictions())));
         }
@@ -110,17 +113,29 @@ public final class EnsembleAnalysis {
                     opt.bootstrapResamples(), ciSeed + 2)
                 : new double[] {Double.NaN, Double.NaN, Double.NaN};
             results.add(new MethodResult(specs.get(i), o.predictions(), o.closed(), metrics.get(i),
-                f1Ci, mccCi, fp, tp, rv, p, diff));
+                f1Ci, mccCi, fp, tp, rv, p, diff, o.calibrationTps()));
         }
 
         // Descriptive: each voter's balanced accuracy and the weights learned on ALL findings
         List<Double> balAcc = new ArrayList<>();
         for (int j = 0; j < data.voters().size(); j++) balAcc.add(Methods.balancedAccuracy(samples, j));
-        Methods.WeightedVote wv = new Methods.WeightedVote();
-        wv.fit(samples);
+        int m = data.voters().size();
+        double[][] agreement = new double[m][m];
+        double[][] errorCorr = new double[m][m];
+        for (int a = 0; a < m; a++)
+            for (int b = 0; b < m; b++) {
+                agreement[a][b] = Methods.agreement(samples, a, b);
+                errorCorr[a][b] = Methods.errorCorrelation(samples, a, b);
+            }
+        double[] trust = null;
+        if (data.hasProbabilities()) {
+            Methods.SoftVote sv = new Methods.SoftVote();
+            sv.fit(samples);
+            trust = sv.trust();
+        }
 
         return new Result(data, opt, folds, results, specs.get(bestSingle).name(), balAcc,
-            wv.weights(), wv.fellBack());
+            agreement, errorCorr, trust);
     }
 
     static List<Verdict> verdicts(Prediction[] predictions) {

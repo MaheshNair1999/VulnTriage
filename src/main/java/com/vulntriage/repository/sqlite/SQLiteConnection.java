@@ -182,7 +182,8 @@ public class SQLiteConnection {
                     remediation       TEXT,
                     model_used        TEXT    NOT NULL,
                     prompt_version    TEXT    NOT NULL,
-                    created_at        TEXT    NOT NULL
+                    created_at        TEXT    NOT NULL,
+                    verdict_probs     TEXT
                 )
             """);
 
@@ -295,6 +296,14 @@ public class SQLiteConnection {
                 try (Statement st = connection.createStatement()) {
                     st.executeUpdate("ALTER TABLE findings ADD COLUMN cvss_score REAL");
                 }
+        });
+        runMigration("verdict_probs column", () -> {
+            if (!columnExists("llm_results", "verdict_probs")) {
+                try (Statement st = connection.createStatement()) {
+                    st.executeUpdate("ALTER TABLE llm_results ADD COLUMN verdict_probs TEXT");
+                }
+                log.info("Schema migration: added 'verdict_probs' column to llm_results table");
+            }
         });
         runMigration("performance indexes", () -> {
             try (Statement st = connection.createStatement()) {

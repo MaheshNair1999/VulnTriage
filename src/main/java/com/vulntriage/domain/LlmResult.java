@@ -21,8 +21,42 @@ public class LlmResult {
     private String        modelUsed;      // e.g. "qwen3:8b"
     private String        promptVersion;  // e.g. "v1.0" — track prompt changes
     private LocalDateTime createdAt;
+    private double[]      verdictProbs;   // model's own P(TP), P(FP), P(REVIEW) from token log-probs; may be null
 
     public LlmResult() {}
+
+    /** The model's probability per verdict ({@code Verdict.ordinal()} order), or null if not recorded. */
+    public double[] getVerdictProbs()               { return verdictProbs; }
+    public void     setVerdictProbs(double[] probs) { this.verdictProbs = probs; }
+
+    /** Stored form: {@code "0.912000,0.080000,0.008000"} (TP, FP, REVIEW), locale independent. */
+    public static String encodeProbs(double[] probs) {
+        if (probs == null || probs.length != Verdict.values().length) return null;
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < probs.length; i++) {
+            if (Double.isNaN(probs[i]) || probs[i] < 0) return null;
+            if (i > 0) sb.append(',');
+            sb.append(String.format(java.util.Locale.ROOT, "%.6f", probs[i]));
+        }
+        return sb.toString();
+    }
+
+    /** Inverse of {@link #encodeProbs}; null for missing or malformed text. */
+    public static double[] decodeProbs(String text) {
+        if (text == null || text.isBlank()) return null;
+        String[] parts = text.split(",");
+        if (parts.length != Verdict.values().length) return null;
+        double[] out = new double[parts.length];
+        try {
+            for (int i = 0; i < parts.length; i++) {
+                out[i] = Double.parseDouble(parts[i].trim());
+                if (Double.isNaN(out[i]) || out[i] < 0) return null;
+            }
+        } catch (NumberFormatException e) {
+            return null;
+        }
+        return out;
+    }
 
     // ── Getters & Setters ──────────────────────────────────────────────────
 

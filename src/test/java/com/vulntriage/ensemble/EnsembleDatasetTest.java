@@ -18,6 +18,43 @@ class EnsembleDatasetTest {
         return new VoteRow(id, finding, model, prompt, verdict, 80);
     }
 
+    private static VoteRow voteP(long id, long finding, String model, String verdict, String probs) {
+        return new VoteRow(id, finding, model, "v1.0", verdict, 80, probs);
+    }
+
+    @Test
+    void tokenProbabilities_areCarriedPerVoter_andAllOrNothing() {
+        List<VoteRow> votes = List.of(
+            voteP(1, 10, "a:7b", "TP", "0.9,0.05,0.05"), voteP(2, 10, "b:8b", "FP", "0.2,0.7,0.1"),
+            voteP(3, 11, "a:7b", "FP", "0.1,0.8,0.1"),   voteP(4, 11, "b:8b", "FP", null));
+        List<TruthRow> truth = List.of(new TruthRow(1, 10, "TP"), new TruthRow(2, 11, "FP"));
+        EnsembleDataset d = EnsembleDataset.build(votes, truth, Map.of(), v -> true, false);
+
+        assertEquals(2, d.samples().size());
+        assertTrue(d.samples().get(0).hasProbs());
+        assertArrayEquals(new double[] {0.9, 0.05, 0.05}, d.samples().get(0).probs()[0], 1e-9);
+        assertArrayEquals(new double[] {0.2, 0.7, 0.1}, d.samples().get(0).probs()[1], 1e-9);
+        assertFalse(d.samples().get(1).hasProbs(), "one voter lacks probabilities for finding 11");
+        assertEquals(1, d.samplesWithProbs());
+        assertFalse(d.hasProbabilities(), "soft voting needs every finding to have them");
+
+        List<VoteRow> complete = List.of(votes.get(0), votes.get(1), votes.get(2), voteP(4, 11, "b:8b", "FP", "0.1,0.8,0.1"));
+        assertTrue(EnsembleDataset.build(complete, truth, Map.of(), v -> true, false).hasProbabilities());
+    }
+
+    @Test
+    void completeVoteSamples_includeUnlabelledFindingsAndTheirProbabilities() {
+        List<VoteRow> votes = List.of(
+            voteP(1, 10, "a:7b", "TP", "0.9,0.05,0.05"), voteP(2, 10, "b:8b", "FP", "0.2,0.7,0.1"),
+            voteP(3, 12, "a:7b", "FP", "0.1,0.8,0.1"),   voteP(4, 12, "b:8b", "FP", "garbage"));
+        List<EnsembleSample> s = EnsembleDataset.completeVoteSamples(votes,
+            List.of(new Voter("a:7b", "v1.0"), new Voter("b:8b", "v1.0")), Map.of());
+        assertEquals(2, s.size());
+        assertTrue(s.get(0).hasProbs());
+        assertNull(s.get(0).truth());
+        assertFalse(s.get(1).hasProbs(), "unreadable probabilities count as missing");
+    }
+
     @Test
     void build_keepsLatestVoteAndLatestReview_andOnlyCompleteCases() {
         List<VoteRow> votes = List.of(

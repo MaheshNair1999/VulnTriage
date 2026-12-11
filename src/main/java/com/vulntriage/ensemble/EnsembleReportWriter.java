@@ -85,11 +85,14 @@ public final class EnsembleReportWriter {
             m.put("promptVersion", v.promptVersion());
             m.put("labelledCoverage", d.labelledCoverage().get(v));
             m.put("balancedAccuracy", num(r.voterBalancedAccuracy().get(j)));
-            m.put("weightedVoteWeight", num(r.weightedVoteWeights()[j]));
+            if (r.softTrust() != null) m.put("softVoteTrust", num(r.softTrust()[j]));
             voters.add(m);
         }
         root.put("voters", voters);
-        root.put("weightedVoteFellBackToEqualWeights", r.weightedVoteFellBack());
+        root.put("softVoteAvailable", d.hasProbabilities());
+        root.put("findingsWithTokenProbabilities", d.samplesWithProbs());
+        root.put("voterAgreement", matrix(r.voterAgreement()));
+        root.put("voterErrorCorrelation", matrix(r.voterErrorCorrelation()));
         root.put("rankingMetric", "mcc");
         root.put("bestSingleModel", r.bestSingleName());
         root.put("bestEnsemble", r.bestEnsemble().spec().name());
@@ -122,6 +125,7 @@ public final class EnsembleReportWriter {
             ac.put("fpClosed", mr.fpClosed());
             ac.put("tpWronglyClosed", mr.tpClosed());
             ac.put("reviewClosed", mr.reviewClosed());
+            ac.put("calibrationTps", mr.calibrationTps());
             ac.put("fpClosedShare", num(d.classCount(Verdict.FP) == 0 ? Double.NaN
                 : (double) mr.fpClosed() / d.classCount(Verdict.FP)));
             m.put("safeAutoClose", ac);
@@ -199,8 +203,8 @@ public final class EnsembleReportWriter {
         // Header
         h.append("<header><p class=\"eyebrow\">VulnTriage · LLM ensemble experiment</p>")
          .append("<h1>Do several models vote better than one?</h1>")
-         .append("<p class=\"lede\">").append(d.voters().size()).append(" models compared with majority, weighted, ")
-         .append("Bayes and stacking ensembles on ").append(d.samples().size())
+         .append("<p class=\"lede\">").append(d.voters().size()).append(" models compared with ")
+         .append(esc(ensembleNames(r))).append(" on ").append(d.samples().size())
          .append(" manually labelled findings, ranked by Matthews correlation (MCC) and scored by ").append(r.effectiveFolds())
          .append("-fold cross-validation (every number comes from findings the method was not trained on).</p>")
          .append("<p class=\"meta\">Database: ").append(esc(source)).append(" · Generated ").append(esc(generated))
@@ -240,18 +244,35 @@ public final class EnsembleReportWriter {
             h.append(" ").append(d.skippedInvalidRows()).append(" stored rows had an unknown verdict and were ignored.");
         }
         h.append("</p><div class=\"scroll\"><table><thead><tr><th>Model @ prompt</th><th class=\"n\">Labelled findings triaged</th>")
-         .append("<th class=\"n\">Balanced accuracy</th><th class=\"n\">Weighted-vote weight</th></tr></thead><tbody>");
+         .append("<th class=\"n\">Balanced accuracy</th>")
+         .append(r.softTrust() != null ? "<th class=\"n\">Soft-vote trust</th>" : "")
+         .append("</tr></thead><tbody>");
         for (int j = 0; j < d.voters().size(); j++) {
             Voter v = d.voters().get(j);
             h.append("<tr><td>").append(esc(v.id())).append("</td><td class=\"n\">")
              .append(d.labelledCoverage().get(v)).append("</td><td class=\"n\">")
-             .append(f3(r.voterBalancedAccuracy().get(j))).append("</td><td class=\"n\">")
-             .append(f3(r.weightedVoteWeights()[j])).append("</td></tr>");
+             .append(f3(r.voterBalancedAccuracy().get(j))).append("</td>")
+             .append(r.softTrust() != null ? "<td class=\"n\">" + f3(r.softTrust()[j]) + "</td>" : "")
+             .append("</tr>");
         }
         h.append("</tbody></table></div>");
-        if (r.weightedVoteFellBack()) {
-            h.append("<p class=\"note\">No model beats chance on balanced accuracy, so the weighted vote ")
-             .append("gives every model the same weight (it equals the majority vote).</p>");
+        if (r.softTrust() != null) {
+            h.append("<p class=\"note\">Soft-vote trust is the weight the calibrated soft vote gives each model's ")
+             .append("token probabilities (0 = ignored; an equal share is ").append(f3(1.0 / d.voters().size()))
+             .append(").</p>");
+        } else {
+            h.append("<p class=\"note\">The calibrated soft vote is not shown: ").append(d.samplesWithProbs())
+             .append(" of ").append(d.samples().size()).append(" findings have token probabilities from every ")
+             .append("model. Triage records them automatically with Ollama; re-run the models on these findings ")
+             .append("to enable it.</p>");
+        }
+        if (d.voters().size() >= 2) {
+            h.append("<h3>Do the models make the same mistakes?</h3>")
+             .append("<p>Agreement is how often two models give the same verdict. Error correlation is the ")
+             .append("correlation between &ldquo;model A is wrong&rdquo; and &ldquo;model B is wrong&rdquo;: ")
+             .append("near 1 means they repeat each other's errors, so combining them gains little; ")
+             .append("near 0 means independent errors, which voting can exploit.</p>")
+             .append(pairTable(r));
         }
         h.append("</section>");
 
@@ -275,11 +296,12 @@ public final class EnsembleReportWriter {
 
         // Chart 2: safe auto-close
         h.append("<section><h2>Safe auto-close</h2>")
-         .append("<p>How many false positives each method could dismiss without a human, using a cut-off learned on ")
-         .append("the training findings so that ");
-        if (r.options().maxTpLoss() <= 0) h.append("no real TP");
-        else h.append("at most ").append(pct(r.options().maxTpLoss())).append(" of real TPs");
-        h.append(" in training would have been dismissed. Results are on the held-out findings.</p>");
+         .append("<p>How many false positives each method could dismiss without a human. The cut-off is ")
+         .append("<b>conformal</b>: a finding is closed only if its FP score is higher than that of all but ")
+         .append(pct(r.options().maxTpLoss())).append(" of known real TPs, scored out-of-sample, which bounds the ")
+         .append("chance of closing a real TP at about ").append(pct(r.options().maxTpLoss()))
+         .append(" for findings that resemble the reviewed ones. Results are on the held-out findings.</p>")
+         .append("<p class=\"note\">").append(esc(autoCloseGuaranteeNote(r))).append("</p>");
         List<Bar> acBars = new ArrayList<>();
         for (EnsembleAnalysis.MethodResult m : r.methods()) {
             if (m.spec().kind() == MethodSpec.Kind.BASELINE) continue;
@@ -366,7 +388,7 @@ public final class EnsembleReportWriter {
 
         // Reproducibility
         h.append("<section><h2>Reproducibility</h2><p class=\"meta\">").append(r.effectiveFolds())
-         .append(" stratified folds · seed ").append(r.options().seed()).append(" · max TP loss for auto-close ")
+         .append(" stratified folds · seed ").append(r.options().seed()).append(" · auto-close risk target ")
          .append(fmt(r.options().maxTpLoss(), 3)).append(" · ").append(r.options().bootstrapResamples())
          .append(" bootstrap resamples · predictions per finding in ").append(CSV).append(", numbers in ").append(JSON)
          .append(".</p></section>");
@@ -395,8 +417,23 @@ public final class EnsembleReportWriter {
                 + "and averages (balanced accuracy, macro-F1) are over FP and TP only.");
         }
         if (d.voters().size() == 2) {
-            out.add("With only two models, majority vote can only agree or send the finding to REVIEW. "
-                + "Three or more models are needed for a real vote.");
+            out.add("With only two models there is little to combine: when they disagree, the ensemble "
+                + "has to learn from your labels which one to believe. Three or more models, ideally "
+                + "from different families, give the ensemble much more to work with.");
+        }
+        if (!d.hasProbabilities()) {
+            out.add("Calibrated soft vote is unavailable: only " + d.samplesWithProbs() + " of "
+                + d.samples().size() + " findings have token probabilities from every model. "
+                + "Triage with Ollama records them from now on.");
+        }
+        out.add(autoCloseGuaranteeNote(r));
+        double worstCorr = Double.NEGATIVE_INFINITY;
+        for (int a = 0; a < d.voters().size(); a++)
+            for (int b = a + 1; b < d.voters().size(); b++)
+                worstCorr = Math.max(worstCorr, r.voterErrorCorrelation()[a][b]);
+        if (worstCorr > 0.5) {
+            out.add("Some models repeat each other's mistakes (error correlation up to " + f3(worstCorr)
+                + "), so combining them gains little.");
         }
         Set<String> models = new HashSet<>();
         for (Voter v : d.voters()) models.add(v.model());
@@ -412,6 +449,59 @@ public final class EnsembleReportWriter {
             + "from different families.");
         out.add("Self-reported LLM confidence is not used: in this project it did not separate right from wrong answers.");
         return out;
+    }
+
+    /** Names of the ensemble methods in the result, for headings. */
+    static String ensembleNames(EnsembleAnalysis.Result r) {
+        List<String> names = new ArrayList<>();
+        for (EnsembleAnalysis.MethodResult m : r.methods())
+            if (m.spec().kind() == MethodSpec.Kind.ENSEMBLE) names.add(m.spec().name().toLowerCase(Locale.ROOT));
+        return names.isEmpty() ? "no ensemble" : String.join(" and ", names);
+    }
+
+    /** What the auto-close guarantee can and cannot promise given how many TPs there are to calibrate on. */
+    static String autoCloseGuaranteeNote(EnsembleAnalysis.Result r) {
+        int calib = Integer.MAX_VALUE;
+        for (EnsembleAnalysis.MethodResult m : r.methods())
+            if (m.spec().kind() == MethodSpec.Kind.ENSEMBLE) calib = Math.min(calib, m.calibrationTps());
+        if (calib == Integer.MAX_VALUE) calib = 0;
+        double target = r.options().maxTpLoss();
+        if (calib < 2) {
+            return "Safe auto-close could not be calibrated: it needs at least 2 reviewed true positives in the "
+                + "training findings, so nothing is closed automatically.";
+        }
+        double minAlpha = AutoClosePolicy.minimumAlpha(calib);
+        if (target < minAlpha - 1e-9) {
+            return "Safe auto-close: with " + calib + " known true positives the smallest risk that can be promised "
+                + "is " + pct(minAlpha) + ", above the " + pct(target) + " you asked for, so nothing is closed "
+                + "automatically. Review more true positives or allow a higher risk.";
+        }
+        return "Safe auto-close: with " + calib + " known true positives the risk of closing a real TP is bounded "
+            + "by about " + pct(target) + " (best possible with this many: " + pct(minAlpha) + "). The bound "
+            + "assumes new findings resemble the reviewed ones.";
+    }
+
+    private static String pairTable(EnsembleAnalysis.Result r) {
+        EnsembleDataset d = r.dataset();
+        StringBuilder t = new StringBuilder("<div class=\"scroll\"><table><thead><tr><th>Model A</th><th>Model B</th>")
+            .append("<th class=\"n\">Agreement</th><th class=\"n\">Error correlation</th></tr></thead><tbody>");
+        for (int a = 0; a < d.voters().size(); a++)
+            for (int b = a + 1; b < d.voters().size(); b++)
+                t.append("<tr><td>").append(esc(d.voters().get(a).id())).append("</td><td>")
+                 .append(esc(d.voters().get(b).id())).append("</td><td class=\"n\">")
+                 .append(pct(r.voterAgreement()[a][b])).append("</td><td class=\"n\">")
+                 .append(f3(r.voterErrorCorrelation()[a][b])).append("</td></tr>");
+        return t.append("</tbody></table></div>").toString();
+    }
+
+    private static List<List<Object>> matrix(double[][] m) {
+        List<List<Object>> rows = new ArrayList<>();
+        for (double[] row : m) {
+            List<Object> out = new ArrayList<>();
+            for (double v : row) out.add(num(v));
+            rows.add(out);
+        }
+        return rows;
     }
 
     private static void card(StringBuilder h, String label, String value, String sub) {
@@ -605,7 +695,7 @@ public final class EnsembleReportWriter {
         header{margin-bottom:24px}.eyebrow{color:var(--ensemble);font-weight:600;letter-spacing:.04em;
           text-transform:uppercase;font-size:12px;margin:0}h1{font-size:28px;line-height:1.2;margin:6px 0 10px}
         .lede{font-size:16px;max-width:760px;margin:0 0 6px}.meta,.note,.legend,figcaption{color:var(--muted);font-size:13px}
-        h2{font-size:19px;margin:0 0 8px}section{background:var(--surface);border:1px solid var(--line);
+        h2{font-size:19px;margin:0 0 8px}h3{font-size:15px;margin:18px 0 6px}section{background:var(--surface);border:1px solid var(--line);
           border-radius:10px;padding:20px;margin:16px 0}
         .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;background:none;
           border:0;padding:0}.card{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px}
