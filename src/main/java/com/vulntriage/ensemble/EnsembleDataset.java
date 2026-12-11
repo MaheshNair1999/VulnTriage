@@ -20,6 +20,8 @@ import java.util.function.Predicate;
  *       methods are compared on exactly the same findings.</li>
  *   <li>Rows whose verdict is not TP/FP/REVIEW are skipped and counted.</li>
  *   <li>Results from the mock strategy are ignored unless explicitly included.</li>
+ *   <li>Results written by {@link EnsembleApplier} (prompt version {@code ensemble}) are never voters:
+ *       an ensemble must not vote on its own output.</li>
  * </ul>
  */
 public final class EnsembleDataset {
@@ -92,6 +94,7 @@ public final class EnsembleDataset {
             if (parseVerdict(r.verdict()).isEmpty()) { invalid++; continue; }
             Voter voter = new Voter(r.model(), r.promptVersion());
             if (!includeMock && isMock(voter)) continue;
+            if (isEnsembleOutput(voter)) continue;
             available.add(voter);
             if (!voterFilter.test(voter)) continue;
             byVoter.computeIfAbsent(voter, k -> new HashMap<>())
@@ -132,6 +135,41 @@ public final class EnsembleDataset {
             new ArrayList<>(available));
     }
 
+    /**
+     * Every finding (labelled or not) that all {@code voters} have a valid verdict for, using each
+     * voter's latest result. {@link EnsembleSample#truth()} is null: these are the findings a fitted
+     * ensemble can be applied to. Ordered by finding id.
+     */
+    public static List<EnsembleSample> completeVoteSamples(List<VoteRow> votes, List<Voter> voters,
+                                                           Map<Long, FindingInfo> info) {
+        Map<Voter, Map<Long, VoteRow>> byVoter = new HashMap<>();
+        for (Voter v : voters) byVoter.put(v, new HashMap<>());
+        for (VoteRow r : votes) {
+            if (r.model() == null || r.promptVersion() == null || parseVerdict(r.verdict()).isEmpty()) continue;
+            Map<Long, VoteRow> m = byVoter.get(new Voter(r.model(), r.promptVersion()));
+            if (m != null) m.merge(r.findingId(), r, (a, b) -> a.resultId() >= b.resultId() ? a : b);
+        }
+        if (voters.isEmpty()) return List.of();
+        List<EnsembleSample> out = new ArrayList<>();
+        for (Long id : new TreeSet<>(byVoter.get(voters.get(0)).keySet())) {
+            Verdict[] vs = new Verdict[voters.size()];
+            int[] conf = new int[voters.size()];
+            boolean complete = true;
+            for (int i = 0; i < voters.size(); i++) {
+                VoteRow r = byVoter.get(voters.get(i)).get(id);
+                if (r == null) { complete = false; break; }
+                vs[i] = parseVerdict(r.verdict()).orElseThrow();
+                conf[i] = r.confidence();
+            }
+            if (!complete) continue;
+            FindingInfo fi = info.get(id);
+            out.add(new EnsembleSample(id, null, vs, conf,
+                fi != null && fi.source() != null ? fi.source() : "",
+                fi != null && fi.repository() != null ? fi.repository() : ""));
+        }
+        return out;
+    }
+
     /** Test/demo factory from already-built samples. */
     public static EnsembleDataset of(List<Voter> voters, List<EnsembleSample> samples) {
         Map<Voter, Integer> cov = new LinkedHashMap<>();
@@ -146,6 +184,10 @@ public final class EnsembleDataset {
         } catch (IllegalArgumentException e) {
             return Optional.empty();
         }
+    }
+
+    static boolean isEnsembleOutput(Voter v) {
+        return EnsembleApplier.PROMPT_VERSION.equals(v.promptVersion());
     }
 
     private static boolean isMock(Voter v) {

@@ -44,7 +44,10 @@ public class EvaluationView {
     private final AppContext       ctx        = AppContext.getInstance();
     private final MetricsCalculator calculator = new MetricsCalculator();
 
+    private static final String ALL_MODELS = "All models in this run";
+
     private ComboBox<RunItem>  runSelector;
+    private ComboBox<String>   runModelSelector;
     private VBox               metricsArea;
     private VBox               matrixArea;
     private VBox               scannerArea;
@@ -88,6 +91,16 @@ public class EvaluationView {
         runSelector.setStyle("-fx-font-size: 12px;");
         loadRuns();
 
+        runModelSelector = new ComboBox<>();
+        runModelSelector.setPrefWidth(250);
+        runModelSelector.getItems().add(ALL_MODELS);
+        runModelSelector.getSelectionModel().selectFirst();
+        runModelSelector.setStyle("-fx-font-size: 12px;");
+        runModelSelector.setTooltip(new Tooltip("A run can hold results from several models. "
+            + "Pick one to see its numbers on their own."));
+        runSelector.valueProperty().addListener((o, a, b) -> refreshRunModels());
+        refreshRunModels();   // loadRuns() ran before this box existed
+
         Button loadBtn = primaryBtn("Load Results");
         loadBtn.setOnAction(e -> loadSelectedRun());
 
@@ -103,7 +116,7 @@ public class EvaluationView {
 
         header.getChildren().addAll(
             titleBlock, spacer,
-            runSelector, loadBtn, exportJsonBtn, exportCsvBtn, exportReportBtn, deleteBtn
+            runSelector, runModelSelector, loadBtn, exportJsonBtn, exportCsvBtn, exportReportBtn, deleteBtn
         );
         return header;
     }
@@ -152,6 +165,41 @@ public class EvaluationView {
         if (!runSelector.getItems().isEmpty()) {
             runSelector.getSelectionModel().selectFirst();
         }
+        refreshRunModels();
+    }
+
+    /** Models that have results in the selected run; the box is only useful when there are several. */
+    private void refreshRunModels() {
+        if (runModelSelector == null) return;
+        RunItem sel = runSelector == null ? null : runSelector.getValue();
+        List<String> models = sel == null ? List.of()
+            : ctx.llmRepo().findByEvaluationRunId(sel.run.getId()).stream()
+                .map(EvaluationView::modelOf).distinct().sorted().toList();
+        List<String> items = new java.util.ArrayList<>();
+        items.add(ALL_MODELS);
+        items.addAll(models);
+        String current = runModelSelector.getValue();
+        runModelSelector.getItems().setAll(items);
+        runModelSelector.getSelectionModel().clearSelection();
+        runModelSelector.getSelectionModel().select(current != null && items.contains(current) ? items.indexOf(current) : 0);
+        runModelSelector.setDisable(models.size() < 2);
+    }
+
+    private static String modelOf(LlmResult r) {
+        return r.getModelUsed() == null || r.getModelUsed().isBlank() ? "unknown model" : r.getModelUsed();
+    }
+
+    /** "model @ prompt version": what identifies one set of triage results. */
+    private static String voterKey(LlmResult r) {
+        String v = r.getPromptVersion() != null ? r.getPromptVersion() : "unknown";
+        return modelOf(r) + " @ " + v;
+    }
+
+    /** Result filter for the model picked in the header (null = every model in the run). */
+    private java.util.function.Predicate<LlmResult> runModelFilter() {
+        String m = runModelSelector == null ? null : runModelSelector.getValue();
+        if (m == null || ALL_MODELS.equals(m)) return null;
+        return r -> m.equals(modelOf(r));
     }
 
     private java.util.Set<Long> validFindingIds() {
@@ -170,7 +218,7 @@ public class EvaluationView {
 
         EvaluationReport report = calculator.compute(
             selected.run.getId(), ctx.llmRepo(), ctx.reviewRepo(), ctx.evalRepo(),
-            validFindingIds());
+            validFindingIds(), runModelFilter());
 
         if (report.getTotalCompared() == 0) {
             statusLabel.setText(
@@ -183,7 +231,8 @@ public class EvaluationView {
         }
 
         currentRunId = selected.run.getId();
-        statusLabel.setText("Showing results for: " + selected.run.getName()
+        String modelNote = runModelFilter() == null ? "" : "  ·  model: " + runModelSelector.getValue();
+        statusLabel.setText("Showing results for: " + selected.run.getName() + modelNote
             + "  ·  " + report.getTotalCompared() + " finding pairs compared");
 
         renderMetrics(report);
@@ -423,10 +472,9 @@ public class EvaluationView {
     private void renderVersionComparison() {
         compareArea.getChildren().clear();
 
-        // Discover all versions that actually have results
+        // Every model + prompt version that has results
         List<String> allVersions = ctx.llmRepo().findAll().stream()
-            .map(LlmResult::getPromptVersion)
-            .filter(v -> v != null && !v.isBlank())
+            .map(EvaluationView::voterKey)
             .distinct().sorted()
             .collect(java.util.stream.Collectors.toList());
 
@@ -436,7 +484,7 @@ public class EvaluationView {
             .collect(java.util.stream.Collectors.toMap(
                 ManualReview::getFindingId, r -> r, (a, b) -> b));
 
-        Label heading = new Label("Prompt Version Comparison");
+        Label heading = new Label("Model / Prompt Version Comparison");
         heading.setStyle("-fx-font-size: 15px; -fx-font-weight: bold; -fx-text-fill: " + TEXT + ";");
 
         VBox tableContainer = new VBox(8);
@@ -451,13 +499,16 @@ public class EvaluationView {
             javafx.collections.FXCollections.observableArrayList(allVersions));
         baseBox.setValue(allVersions.get(0));
         baseBox.setStyle("-fx-font-size: 12px;");
+        baseBox.setPrefWidth(300);
 
         ComboBox<String> vsBox = new ComboBox<>(
             javafx.collections.FXCollections.observableArrayList(allVersions));
         vsBox.setValue(allVersions.get(allVersions.size() - 1));
         vsBox.setStyle("-fx-font-size: 12px;");
+        vsBox.setPrefWidth(300);
 
         HBox pickerRow = new HBox(10, baseLabel, baseBox, vsLabel, vsBox);
+        pickerRow.setMaxWidth(Double.MAX_VALUE);
         pickerRow.setAlignment(Pos.CENTER_LEFT);
         pickerRow.setPadding(new Insets(0, 0, 4, 0));
 
@@ -466,7 +517,7 @@ public class EvaluationView {
             String vs   = vsBox.getValue();
             tableContainer.getChildren().clear();
             if (base == null || vs == null || base.equals(vs)) {
-                Label err = new Label("Select two different versions to compare.");
+                Label err = new Label("Select two different models / versions to compare.");
                 err.setStyle("-fx-font-size: 11px; -fx-text-fill: " + MUTED + ";");
                 tableContainer.getChildren().add(err);
                 return;
@@ -484,11 +535,13 @@ public class EvaluationView {
     private void buildComparisonTable(VBox container, String baseVer, String vsVer,
             java.util.Map<Long, ManualReview> reviewMap) {
 
-        List<LlmResult> baseResults = ctx.llmRepo().findAllByPromptVersion(baseVer);
-        List<LlmResult> vsResults   = ctx.llmRepo().findAllByPromptVersion(vsVer);
+        // baseVer / vsVer are "model @ prompt version" keys
+        List<LlmResult> everything = ctx.llmRepo().findAll();
+        List<LlmResult> baseResults = everything.stream().filter(r -> baseVer.equals(voterKey(r))).toList();
+        List<LlmResult> vsResults   = everything.stream().filter(r -> vsVer.equals(voterKey(r))).toList();
 
         if (baseResults.isEmpty() || vsResults.isEmpty()) {
-            Label msg = new Label("No results for one of the selected versions.");
+            Label msg = new Label("No results for one of the selected models / versions.");
             msg.setStyle("-fx-font-size: 11px; -fx-text-fill: " + MUTED + ";");
             container.getChildren().add(msg);
             return;
@@ -592,17 +645,17 @@ public class EvaluationView {
             .collect(java.util.stream.Collectors.toMap(
                 ManualReview::getFindingId, r -> r, (a, b) -> b));
 
-        // Group by prompt version (preserving insertion order)
-        java.util.Map<String, List<LlmResult>> byVersion = new java.util.LinkedHashMap<>();
+        // Group by model + prompt version: results of different models are never mixed
+        java.util.Map<String, List<LlmResult>> byVersion = new java.util.TreeMap<>();
         for (LlmResult lr : allLlm) {
-            String v = lr.getPromptVersion() != null ? lr.getPromptVersion() : "unknown";
-            byVersion.computeIfAbsent(v, k -> new java.util.ArrayList<>()).add(lr);
+            byVersion.computeIfAbsent(voterKey(lr), k -> new java.util.ArrayList<>()).add(lr);
         }
 
-        Label heading = new Label("Version-Based Evaluation");
+        Label heading = new Label("Evaluation by Model & Prompt Version");
         heading.setStyle("-fx-font-size: 15px; -fx-font-weight: bold; -fx-text-fill: " + TEXT + ";");
         Label sub = new Label(
-            "Per-prompt-version metrics across all findings triaged by each version");
+            "Metrics for each model and prompt version separately, over all findings it triaged "
+            + "that you have manually reviewed");
         sub.setStyle("-fx-font-size: 11px; -fx-text-fill: " + MUTED + "; -fx-font-style: italic;");
         sub.setWrapText(true);
 
@@ -662,42 +715,49 @@ public class EvaluationView {
             .collect(java.util.stream.Collectors.toMap(
                 ManualReview::getFindingId, r -> r, (a, b) -> b));
 
-        VersionMetrics m = computeVersionMetrics(allLlm, reviewMap);
-
-        Label heading = new Label("Total Evaluation");
+        Label heading = new Label("Total Evaluation by Model");
         heading.setStyle("-fx-font-size: 15px; -fx-font-weight: bold; -fx-text-fill: " + TEXT + ";");
         Label sub = new Label(
-            "Aggregate metrics across all LLM results in the database — all versions combined, "
-            + "latest result per finding");
+            "One block per model, all of its prompt versions combined (latest result per finding). "
+            + "Models are never mixed together.");
         sub.setStyle("-fx-font-size: 11px; -fx-text-fill: " + MUTED + "; -fx-font-style: italic;");
         sub.setWrapText(true);
+        totalArea.getChildren().addAll(heading, sub);
 
-        HBox cards = new HBox(16);
-        cards.getChildren().addAll(
-            metricCard("TP Recall",
-                pct(m.tpRecall()),
-                GREEN,
-                m.tpTp() + " / " + m.tpTotal() + " real vulnerabilities caught",
-                m.tpRecall() >= 0.7),
-            metricCard("FP Agreement",
-                pct(m.fpAgreement()),
-                AMBER,
-                m.fpFp() + " / " + m.fpTotal() + " false positives agreed",
-                m.fpAgreement() >= 0.5),
-            metricCard("TP Precision",
-                pct(m.tpPrecision()),
-                AMBER,
-                m.tpTp() + " / " + m.predTp() + " TP predictions correct",
-                m.tpPrecision() >= 0.2),
-            metricCard("Findings Triaged",
-                String.valueOf(m.total()),
-                BLUE,
-                "Unique findings with both LLM result and manual review",
-                true)
-        );
-        cards.getChildren().forEach(n -> HBox.setHgrow(n, Priority.ALWAYS));
+        java.util.Map<String, List<LlmResult>> byModel = new java.util.TreeMap<>();
+        for (LlmResult lr : allLlm) byModel.computeIfAbsent(modelOf(lr), k -> new java.util.ArrayList<>()).add(lr);
 
-        totalArea.getChildren().addAll(heading, sub, cards);
+        for (java.util.Map.Entry<String, List<LlmResult>> e : byModel.entrySet()) {
+            VersionMetrics m = computeVersionMetrics(e.getValue(), reviewMap);
+            Label modelLbl = new Label(e.getKey());
+            modelLbl.setStyle("-fx-font-size: 13px; -fx-font-weight: bold; -fx-text-fill: " + BLUE + ";");
+
+            HBox cards = new HBox(16);
+            cards.getChildren().addAll(
+                metricCard("TP Recall",
+                    pct(m.tpRecall()),
+                    GREEN,
+                    m.tpTp() + " / " + m.tpTotal() + " real vulnerabilities caught",
+                    m.tpRecall() >= 0.7),
+                metricCard("FP Agreement",
+                    pct(m.fpAgreement()),
+                    AMBER,
+                    m.fpFp() + " / " + m.fpTotal() + " false positives agreed",
+                    m.fpAgreement() >= 0.5),
+                metricCard("TP Precision",
+                    pct(m.tpPrecision()),
+                    AMBER,
+                    m.tpTp() + " / " + m.predTp() + " TP predictions correct",
+                    m.tpPrecision() >= 0.2),
+                metricCard("Findings Triaged",
+                    String.valueOf(m.total()),
+                    BLUE,
+                    "Unique findings this model triaged",
+                    true)
+            );
+            cards.getChildren().forEach(n -> HBox.setHgrow(n, Priority.ALWAYS));
+            totalArea.getChildren().addAll(modelLbl, cards);
+        }
     }
 
     // ── Scanner breakdown ──────────────────────────────────────────────────
@@ -765,12 +825,12 @@ public class EvaluationView {
         long reviewed  = reviews.size();
 
         // LLM results scoped to the selected run
-        java.util.Map<Long, LlmResult> llmByFinding = reviews.stream()
-            .map(mr -> ctx.llmRepo().findByFindingIdAndRunId(mr.getFindingId(), currentRunId))
-            .filter(Optional::isPresent)
-            .map(Optional::get)
-            .collect(java.util.stream.Collectors.toMap(LlmResult::getFindingId, l -> l,
-                (a, b) -> b));
+        java.util.function.Predicate<LlmResult> modelFilter = runModelFilter();
+        java.util.Map<Long, LlmResult> llmByFinding = new java.util.HashMap<>();
+        for (LlmResult lr : ctx.llmRepo().findByEvaluationRunId(currentRunId)) {
+            if (modelFilter != null && !modelFilter.test(lr)) continue;
+            llmByFinding.merge(lr.getFindingId(), lr, (a, b) -> a.getId() > b.getId() ? a : b);
+        }
 
         List<LlmResult> llmForScanner = reviews.stream()
             .map(mr -> llmByFinding.get(mr.getFindingId()))
@@ -789,35 +849,62 @@ public class EvaluationView {
         String agreementPct = reviewed > 0
             ? String.format("%.1f%%", (double) agreed / reviewed * 100) : "—";
 
-        // Per-version LLM triaged counts (across all runs, scanner-filtered, deduplicated per finding)
+        // Per model + prompt version LLM triaged counts (across all runs, scanner-filtered, deduplicated per finding)
         List<LlmResult> allLlmAll = ctx.llmRepo().findAll();
         java.util.Map<String, java.util.Set<Long>> versionFindingIds = new java.util.LinkedHashMap<>();
         for (LlmResult lr : allLlmAll) {
             Finding f = findingById.get(lr.getFindingId());
             if (!"All Scanners".equals(selectedScanner)
                     && (f == null || !f.getSource().name().equalsIgnoreCase(selectedScanner))) continue;
-            String v = lr.getPromptVersion() != null ? lr.getPromptVersion() : "unknown";
-            versionFindingIds.computeIfAbsent(v, k -> new java.util.HashSet<>()).add(lr.getFindingId());
+            versionFindingIds.computeIfAbsent(voterKey(lr), k -> new java.util.HashSet<>()).add(lr.getFindingId());
         }
 
-        // Summary stat cards
+        // Summary stat cards: three fixed cards, equal width
         HBox summaryCards = new HBox(16);
         summaryCards.getChildren().addAll(
             breakdownCard("Total Findings",    String.valueOf(totalFindings), BLUE,  "From this scanner in database"),
-            breakdownCard("Manually Reviewed", String.valueOf(reviewed),      GREEN, "Findings with TP/FP/REVIEW verdict")
+            breakdownCard("Manually Reviewed", String.valueOf(reviewed),      GREEN, "Findings with TP/FP/REVIEW verdict"),
+            breakdownCard("LLM Agreement", agreementPct, reviewed > 0 ? PURPLE : MUTED, "LLM matched manual verdict")
         );
-        for (java.util.Map.Entry<String, java.util.Set<Long>> vEntry : versionFindingIds.entrySet()) {
-            summaryCards.getChildren().add(
-                breakdownCard("LLM Triaged (" + vEntry.getKey() + ")",
-                    String.valueOf(vEntry.getValue().size()),
-                    AMBER,
-                    "Findings processed by " + vEntry.getKey())
-            );
+        summaryCards.getChildren().forEach(n -> {
+            ((Region) n).setPrefWidth(0);
+            ((Region) n).setMaxWidth(Double.MAX_VALUE);
+            HBox.setHgrow(n, Priority.ALWAYS);
+        });
+
+        // Triaged counts per model + prompt version: one list, so long model names get a full line
+        VBox triagedCard = new VBox(8);
+        triagedCard.setPadding(new Insets(16, 20, 16, 20));
+        triagedCard.setStyle("-fx-background-color: " + CARD + "; -fx-background-radius: 10; "
+            + "-fx-effect: dropshadow(gaussian, rgba(0,0,0,0.05), 8, 0, 0, 2);");
+        Label triagedTitle = new Label("LLM Triaged  ·  findings processed by each model and prompt version");
+        triagedTitle.setStyle("-fx-font-size: 11px; -fx-font-weight: bold; -fx-text-fill: " + MUTED + ";");
+        GridPane triagedGrid = new GridPane();
+        triagedGrid.setHgap(24);
+        triagedGrid.setVgap(6);
+        ColumnConstraints nameCol = new ColumnConstraints();
+        nameCol.setHgrow(Priority.ALWAYS);
+        ColumnConstraints countCol = new ColumnConstraints();
+        countCol.setHalignment(javafx.geometry.HPos.RIGHT);
+        triagedGrid.getColumnConstraints().addAll(nameCol, countCol);
+        int tr = 0;
+        for (java.util.Map.Entry<String, java.util.Set<Long>> vEntry : new java.util.TreeMap<>(versionFindingIds).entrySet()) {
+            Label name = new Label(vEntry.getKey());
+            name.setStyle("-fx-font-size: 12px; -fx-text-fill: " + TEXT + ";");
+            name.setTooltip(new Tooltip(vEntry.getKey()));
+            Label count = new Label(String.valueOf(vEntry.getValue().size()));
+            count.setStyle("-fx-font-size: 14px; -fx-font-weight: bold; -fx-text-fill: " + AMBER + "; "
+                + "-fx-font-family: 'Courier New';");
+            triagedGrid.add(name, 0, tr);
+            triagedGrid.add(count, 1, tr);
+            tr++;
         }
-        summaryCards.getChildren().add(
-            breakdownCard("LLM Agreement", agreementPct, reviewed > 0 ? " + PURPLE + " : MUTED, "LLM matched manual verdict")
-        );
-        summaryCards.getChildren().forEach(n -> HBox.setHgrow(n, Priority.ALWAYS));
+        if (tr == 0) {
+            Label none = new Label("No LLM results yet.");
+            none.setStyle("-fx-font-size: 12px; -fx-text-fill: " + MUTED + ";");
+            triagedGrid.add(none, 0, 0);
+        }
+        triagedCard.getChildren().addAll(triagedTitle, triagedGrid);
 
         // Side-by-side Manual vs LLM verdict distribution
         HBox distributions = new HBox(16);
@@ -827,7 +914,7 @@ public class EvaluationView {
         );
         distributions.getChildren().forEach(n -> HBox.setHgrow(n, Priority.ALWAYS));
 
-        scannerArea.getChildren().addAll(header, summaryCards, distributions);
+        scannerArea.getChildren().addAll(header, summaryCards, triagedCard, distributions);
     }
 
     private VBox verdictDistCard(String title, long tp, long fp, long review, long total) {
@@ -989,7 +1076,7 @@ public class EvaluationView {
             .collect(java.util.stream.Collectors.toMap(LlmResult::getFindingId, l -> l, (a, b) -> b));
 
         EvaluationReport report = calculator.compute(
-            selected.run.getId(), ctx.llmRepo(), ctx.reviewRepo(), ctx.evalRepo(), validIds);
+            selected.run.getId(), ctx.llmRepo(), ctx.reviewRepo(), ctx.evalRepo(), validIds, runModelFilter());
 
         try {
             new HtmlReportExporter().export(

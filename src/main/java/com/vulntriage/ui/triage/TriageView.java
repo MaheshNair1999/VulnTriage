@@ -40,6 +40,7 @@ public class TriageView {
     private final FilteredList<ResultRow>   filteredRows  = new FilteredList<>(resultRows, r -> true);
     private ComboBox<String>                repoFilter;
     private ComboBox<String>                versionFilter;
+    private ComboBox<String>                modelFilter;
 
     public Node build() {
         VBox root = new VBox(0);
@@ -125,6 +126,13 @@ public class TriageView {
         versionFilter.setStyle("-fx-font-size: 12px;");
         versionFilter.setOnAction(e -> applyFilters());
 
+        modelFilter = new ComboBox<>();
+        modelFilter.getItems().add(ALL_MODELS);
+        modelFilter.getSelectionModel().selectFirst();
+        modelFilter.setPrefWidth(220);
+        modelFilter.setStyle("-fx-font-size: 12px;");
+        modelFilter.setOnAction(e -> applyFilters());
+
         Button refreshResultsBtn = secondaryBtn("↻  Refresh");
         refreshResultsBtn.setOnAction(e -> loadExistingResults());
 
@@ -135,7 +143,7 @@ public class TriageView {
         selectionLabel.setVisible(false);
         selectionLabel.setManaged(false);
 
-        headingRow.getChildren().addAll(heading, hint, spacer, selectionLabel, versionFilter, repoFilter, refreshResultsBtn);
+        headingRow.getChildren().addAll(heading, hint, spacer, selectionLabel, modelFilter, versionFilter, repoFilter, refreshResultsBtn);
 
         TableView<ResultRow> table = new TableView<>(filteredRows);
         table.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_FLEX_LAST_COLUMN);
@@ -208,13 +216,14 @@ public class TriageView {
 
                 Alert confirm = new Alert(Alert.AlertType.CONFIRMATION,
                     "Delete " + selected.size() + " triage result(s)? "
-                    + "This removes them from the database and they will be re-triaged next run.",
+                    + "This removes only the selected model's result for each finding; other models' "
+                    + "results for the same findings are kept. Deleted results are re-triaged next run.",
                     ButtonType.YES, ButtonType.NO);
                 confirm.setTitle("Delete Results");
                 confirm.showAndWait().ifPresent(btn -> {
                     if (btn == ButtonType.YES) {
                         selected.forEach(row -> {
-                            ctx.llmRepo().deleteByFindingId(row.getFindingId());
+                            deleteResult(ctx, row);
                             resultRows.remove(row);
                         });
                     }
@@ -231,7 +240,9 @@ public class TriageView {
     private void applyFilters() {
         String repo = repoFilter    != null ? repoFilter.getValue()    : null;
         String ver  = versionFilter != null ? versionFilter.getValue() : null;
+        String mdl  = modelFilter   != null ? modelFilter.getValue()   : null;
         filteredRows.setPredicate(r ->
+            (mdl  == null || ALL_MODELS.equals(mdl)          || mdl.equals(r.getModelUsed())) &&
             (repo == null || "All Repositories".equals(repo) || repo.equals(r.getRepoName())) &&
             (ver  == null || "All Versions".equals(ver)      || ver.equals(r.getPromptVersion()))
         );
@@ -242,8 +253,7 @@ public class TriageView {
     private void showTriageDetail(ResultRow row) {
         com.vulntriage.domain.Finding finding =
             ctx.findingRepo().findById(row.getFindingId()).orElse(null);
-        com.vulntriage.domain.LlmResult llm =
-            ctx.llmRepo().findByFindingId(row.getFindingId()).orElse(null);
+        com.vulntriage.domain.LlmResult llm = resultFor(ctx, row);
 
         if (finding == null || llm == null) return;
 
@@ -384,42 +394,39 @@ public class TriageView {
 
         resultRows.setAll(loaded);
 
-        // Rebuild repo filter options, preserving the current selection
-        if (repoFilter != null) {
-            String currentSelection = repoFilter.getValue();
-            repoFilter.getItems().setAll("All Repositories");
-            repoFilter.getItems().addAll(repoNames);
-            if (currentSelection != null && repoFilter.getItems().contains(currentSelection)) {
-                repoFilter.setValue(currentSelection);
-            } else {
-                repoFilter.getSelectionModel().selectFirst();
-            }
-        }
-
-        // Rebuild version filter from versions actually present in results
-        if (versionFilter != null) {
-            String currentVer = versionFilter.getValue();
-            java.util.List<String> versions = loaded.stream()
-                .map(ResultRow::getPromptVersion)
-                .filter(v -> v != null && !v.isBlank())
-                .distinct()
-                .sorted()
-                .collect(java.util.stream.Collectors.toList());
-            // Disable listener during rebuild to prevent mid-setAll onAction firing
-            versionFilter.setOnAction(null);
-            versionFilter.getItems().setAll("All Versions");
-            versionFilter.getItems().addAll(versions);
-            if (currentVer != null && !currentVer.equals("All Versions")
-                    && versionFilter.getItems().contains(currentVer))
-                versionFilter.setValue(currentVer);
-            else
-                versionFilter.getSelectionModel().selectFirst();
-            versionFilter.setOnAction(e -> applyFilters());
-        }
+        // Rebuild filter options from what is actually present, keeping each current choice
+        rebuildFilter(repoFilter, "All Repositories", new ArrayList<>(repoNames));
+        rebuildFilter(versionFilter, "All Versions", loaded.stream()
+            .map(ResultRow::getPromptVersion)
+            .filter(v -> v != null && !v.isBlank())
+            .distinct().sorted().collect(java.util.stream.Collectors.toList()));
+        rebuildFilter(modelFilter, ALL_MODELS, loaded.stream()
+            .map(ResultRow::getModelUsed)
+            .filter(m -> m != null && !m.isBlank())
+            .distinct().sorted().collect(java.util.stream.Collectors.toList()));
+        applyFilters();
 
     }
 
     // ── Helpers ────────────────────────────────────────────────────────────
+
+    /**
+     * Replaces a filter's options and keeps the user's choice if it still exists, else "All …".
+     * Selection goes through the selection model: replacing the items clears the selected index,
+     * and a plain setValue() with the same value is then a no-op, which left the box blank.
+     */
+    private void rebuildFilter(ComboBox<String> box, String allLabel, List<String> options) {
+        if (box == null) return;
+        String current = box.getValue();
+        box.setOnAction(null);   // no filtering mid-rebuild
+        List<String> items = new ArrayList<>();
+        items.add(allLabel);
+        items.addAll(options);
+        box.getItems().setAll(items);
+        box.getSelectionModel().clearSelection();
+        box.getSelectionModel().select(current != null && items.contains(current) ? items.indexOf(current) : 0);
+        box.setOnAction(e -> applyFilters());
+    }
 
     private void styleField(TextField f) {
         f.setStyle("-fx-font-size: 12px; -fx-border-color: " + BORDER + "; "
@@ -454,6 +461,32 @@ public class TriageView {
     }
 
     // ── Row model ──────────────────────────────────────────────────────────
+
+    static final String ALL_MODELS = "All Models";
+
+    /**
+     * The stored result a table row shows: the one from the row's own model and prompt version
+     * (several models can triage the same finding). Falls back to the newest result for rows
+     * without a model name (old data).
+     */
+    static com.vulntriage.domain.LlmResult resultFor(com.vulntriage.app.AppContext ctx, ResultRow row) {
+        if (row.getModelUsed() != null && !row.getModelUsed().isBlank()) {
+            java.util.Optional<com.vulntriage.domain.LlmResult> exact = ctx.llmRepo()
+                .findByFindingIdPromptVersionAndModel(row.getFindingId(), row.getPromptVersion(), row.getModelUsed());
+            if (exact.isPresent()) return exact.get();
+        }
+        return ctx.llmRepo().findByFindingId(row.getFindingId()).orElse(null);
+    }
+
+    /** Deletes only this row's model + prompt version result (other models' results stay). */
+    static void deleteResult(com.vulntriage.app.AppContext ctx, ResultRow row) {
+        if (row.getModelUsed() != null && !row.getModelUsed().isBlank()) {
+            ctx.llmRepo().deleteByFindingIdPromptVersionAndModel(
+                row.getFindingId(), row.getPromptVersion(), row.getModelUsed());
+        } else {
+            ctx.llmRepo().deleteByFindingId(row.getFindingId());
+        }
+    }
 
     public static class ResultRow {
         private final long   findingId;

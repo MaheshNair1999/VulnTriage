@@ -61,7 +61,7 @@ public class AppContext {
         workflowRepo       = new SQLiteWorkflowRepository();
         promptTemplateRepo = new SQLitePromptTemplateRepository();
         finalReviewRepo    = new SQLiteFinalReviewRepository();
-        triageStrategy = new MockTriageStrategy(); // safe default — switch to Ollama in Settings
+        setTriageStrategy(new MockTriageStrategy()); // safe default — switch to Ollama in Settings
 
         // Load persisted settings
         AppConfig cfg = AppConfig.getInstance();
@@ -76,11 +76,11 @@ public class AppContext {
         // Restore the previously saved provider (Ollama or cloud) on startup
         LlmProvider savedProvider = cfg.getActiveProvider();
         if (savedProvider == LlmProvider.OLLAMA) {
-            this.triageStrategy = new OllamaTriageStrategy(ollamaUrl, ollamaModel);
+            setTriageStrategy(new OllamaTriageStrategy(ollamaUrl, ollamaModel));
         } else {
             String apiKey = cfg.getLlmApiKey();
             String model  = cfg.getLlmModel();
-            this.triageStrategy = new CloudTriageStrategy(savedProvider, apiKey, model);
+            setTriageStrategy(new CloudTriageStrategy(savedProvider, apiKey, model));
         }
     }
 
@@ -106,6 +106,11 @@ public class AppContext {
     public PromptTemplateRepository promptTemplateRepo() { return promptTemplateRepo; }
     public FinalReviewRepository    finalReviewRepo()    { return finalReviewRepo; }
 
+    /** Flush the WAL into the main .db file after a bulk write (see CLAUDE.md, WAL mode). */
+    public void flushDatabase() {
+        com.vulntriage.repository.sqlite.SQLiteConnection.getInstance().checkpoint();
+    }
+
     /** Read-only access for the ensemble analysis, over the open project's shared connection. */
     public com.vulntriage.repository.api.EnsembleDataReader ensembleDataReader() {
         return new com.vulntriage.repository.sqlite.SQLiteEnsembleDataReader();
@@ -115,24 +120,38 @@ public class AppContext {
 
     public TriageStrategy triageStrategy() { return triageStrategy; }
 
+    /**
+     * Name of the active model; changes whenever Settings switches provider or model, so screens
+     * that stay alive between visits (e.g. Triage) can bind to it instead of showing a stale name.
+     */
+    private final javafx.beans.property.StringProperty triageModelName =
+        new javafx.beans.property.SimpleStringProperty();
+
+    public javafx.beans.property.ReadOnlyStringProperty triageModelNameProperty() { return triageModelName; }
+
+    private void setTriageStrategy(TriageStrategy strategy) {
+        this.triageStrategy = strategy;
+        triageModelName.set(strategy.getModelName());
+    }
+
     /** Switch to real Ollama — called from Settings screen */
     public void enableOllama(String url, String model) {
         String cleanUrl = url.endsWith("/") ? url.replaceAll("/+$", "") : url;
         this.ollamaUrl   = cleanUrl;
         this.ollamaModel = model;
-        this.triageStrategy = new OllamaTriageStrategy(cleanUrl, model);
+        setTriageStrategy(new OllamaTriageStrategy(cleanUrl, model));
         AppConfig.getInstance().saveOllamaSettings(cleanUrl, model);
     }
 
     /** Switch to a cloud LLM provider (OpenAI, Anthropic, Gemini, DeepSeek) */
     public void enableCloudProvider(LlmProvider provider, String apiKey, String model) {
-        this.triageStrategy = new CloudTriageStrategy(provider, apiKey, model);
+        setTriageStrategy(new CloudTriageStrategy(provider, apiKey, model));
         AppConfig.getInstance().saveCloudProviderSettings(provider, apiKey, model);
     }
 
     /** Switch back to mock — useful during development/testing */
     public void enableMock() {
-        this.triageStrategy = new MockTriageStrategy();
+        setTriageStrategy(new MockTriageStrategy());
     }
 
     // ── Triage state (per-repo; aggregate property drives sidebar indicator) ─

@@ -219,4 +219,32 @@ class MetricsCalculatorTest {
         assertEquals(0.0, report.getAccuracy(), 0.001);
         assertEquals(0.0, report.getTpRecall(), 0.001);
     }
+
+    @Test
+    void resultFilter_keepsModelsApart() {
+        var manual = buildManualReviews();
+        var modelA = buildLlmResults(manual);             // the internship results
+        modelA.forEach(r -> r.setModelUsed("model-a"));
+        var modelB = new ArrayList<LlmResult>();          // a second model that calls everything FP
+        for (ManualReview m : manual) {
+            LlmResult r = llm(m.getFindingId(), Verdict.FP);
+            r.setId(1000 + m.getFindingId());
+            r.setModelUsed("model-b");
+            modelB.add(r);
+        }
+        var both = new ArrayList<LlmResult>(modelA);
+        both.addAll(modelB);
+
+        var onlyA = calculator.compute(1L, llmRepo(both), reviewRepo(manual), null, null,
+            r -> "model-a".equals(r.getModelUsed()));
+        assertEquals(49, onlyA.getTotalCompared());
+        assertEquals(3, onlyA.getConfusionMatrix().get(Verdict.TP, Verdict.TP));
+        assertEquals(15, onlyA.getConfusionMatrix().get(Verdict.FP, Verdict.FP));
+
+        var onlyB = calculator.compute(1L, llmRepo(both), reviewRepo(manual), null, null,
+            r -> "model-b".equals(r.getModelUsed()));
+        assertEquals(49, onlyB.getTotalCompared());
+        assertEquals(0, onlyB.getConfusionMatrix().get(Verdict.TP, Verdict.TP));
+        assertEquals(41, onlyB.getConfusionMatrix().get(Verdict.FP, Verdict.FP));
+    }
 }

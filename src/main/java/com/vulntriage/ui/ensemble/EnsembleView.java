@@ -1,7 +1,12 @@
 package com.vulntriage.ui.ensemble;
 
 import com.vulntriage.app.AppContext;
+import com.vulntriage.domain.EvaluationRun;
+import com.vulntriage.domain.Finding;
+import com.vulntriage.domain.LlmResult;
 import com.vulntriage.domain.enums.Verdict;
+import com.vulntriage.ensemble.EnsembleApplier;
+import com.vulntriage.ensemble.EnsembleSample;
 import com.vulntriage.ensemble.ClassificationMetrics;
 import com.vulntriage.ensemble.EnsembleAnalysis;
 import com.vulntriage.ensemble.EnsembleDataset;
@@ -64,6 +69,8 @@ public class EnsembleView {
     private VBox resultArea;
 
     private EnsembleAnalysis.Result lastResult;
+    private Button applyBtn;
+    private boolean busy;
 
     public Node build() {
         VBox root = new VBox(0);
@@ -277,6 +284,8 @@ public class EnsembleView {
     }
 
     private void setBusy(boolean busy) {
+        this.busy = busy;
+        if (applyBtn != null) applyBtn.setDisable(busy);
         spinner.setVisible(busy);
         runBtn.setDisable(busy);
         exportBtn.setDisable(busy || lastResult == null);
@@ -319,7 +328,7 @@ public class EnsembleView {
             ((Region) n).setMaxWidth(Double.MAX_VALUE);
         });
 
-        resultArea.getChildren().addAll(cards, verdictBanner(r, single, ens, diff), mccChart(r),
+        resultArea.getChildren().addAll(cards, verdictBanner(r, single, ens, diff), applyCard(r), mccChart(r),
             metricsTable(r), weightsCard(r), caveatsCard(r), methodsCard(r));
     }
 
@@ -569,6 +578,230 @@ public class EnsembleView {
         TitledPane tp = new TitledPane("How the methods work", content);
         tp.setExpanded(false);
         return tp;
+    }
+
+    // ── Apply to all findings ──────────────────────────────────────────────
+
+    /** One row of the "most likely real issues" list. */
+    private record PriorityRow(EnsembleApplier.Applied applied, Finding finding) {}
+
+    private record ApplyOutcome(String modelName, String runName, int saved, int labelled,
+                                Map<Verdict, Integer> counts, List<PriorityRow> top) {}
+
+    private Node applyCard(EnsembleAnalysis.Result r) {
+        VBox card = card();
+        card.getChildren().add(sectionTitle("Use the ensemble on your findings"));
+
+        List<Voter> voters = r.dataset().voters();
+        List<EnsembleSample> candidates = EnsembleDataset.completeVoteSamples(votes, voters, info);
+        Set<Long> labelledIds = new HashSet<>();
+        for (EnsembleSample s : r.dataset().samples()) labelledIds.add(s.findingId());
+        long unreviewed = candidates.stream().filter(c -> !labelledIds.contains(c.findingId())).count();
+
+        Label explain = new Label("Saves one combined verdict for each of the " + candidates.size()
+            + " findings that all " + voters.size() + " ticked models triaged (" + unreviewed
+            + " not reviewed yet). They show up as their own model (prompt version \"" + EnsembleApplier.PROMPT_VERSION
+            + "\") in Triage Results, Evaluate and Case Review, next to the individual models. Reviewed findings get "
+            + "the held-out prediction from the cross-validation, so Evaluate stays honest. Applying again "
+            + "replaces the earlier results of the same combination.");
+        explain.setWrapText(true);
+        explain.setStyle("-fx-font-size: 12px; -fx-text-fill: " + MUTED + ";");
+
+        ComboBox<String> methodBox = new ComboBox<>();
+        for (EnsembleAnalysis.MethodResult m : r.methods())
+            if (m.spec().kind() == MethodSpec.Kind.ENSEMBLE) methodBox.getItems().add(m.spec().name());
+        methodBox.getSelectionModel().select(r.bestEnsemble().spec().name());
+        methodBox.setStyle("-fx-font-size: 12px;");
+
+        Label methodNote = new Label();
+        methodNote.setWrapText(true);
+        Runnable updateNote = () -> {
+            EnsembleAnalysis.MethodResult m = r.method(methodBox.getValue());
+            double[] d = m.mccDiffVsBestSingle();
+            boolean better = d[1] > 0;
+            methodNote.setText("MCC " + f3(m.metrics().mcc()) + " · " + (better
+                ? "reliably better than " + r.bestSingleName() + "."
+                : "not proven better than " + r.bestSingleName()
+                    + " yet; use the combined verdicts as a second opinion and the TP score as a ranking."));
+            methodNote.setStyle("-fx-font-size: 12px; -fx-text-fill: " + (better ? GREEN_DIM : AMBER_DIM) + ";");
+        };
+        methodBox.valueProperty().addListener((o, a, b) -> updateNote.run());
+        updateNote.run();
+
+        applyBtn = primaryBtn("Apply to all findings");
+        applyBtn.setDisable(candidates.isEmpty() || busy);
+
+        Label methodLabel = new Label("Method:");
+        methodLabel.setStyle("-fx-font-size: 12px; -fx-text-fill: " + DIM + ";");
+        HBox row = new HBox(10, methodLabel, methodBox, applyBtn);
+        row.setAlignment(Pos.CENTER_LEFT);
+
+        VBox outcomeArea = new VBox(10);
+        applyBtn.setOnAction(e -> applyEnsemble(r, methodBox.getValue(), candidates, outcomeArea));
+
+        card.getChildren().addAll(explain, row, methodNote, outcomeArea);
+        return card;
+    }
+
+    private void applyEnsemble(EnsembleAnalysis.Result r, String methodName, List<EnsembleSample> candidates,
+                               VBox outcomeArea) {
+        List<Voter> voters = r.dataset().voters();
+        int labelledCount = r.dataset().samples().size();
+        setBusy(true);
+        outcomeArea.getChildren().clear();
+        ProgressBar bar = new ProgressBar(0);
+        bar.setMaxWidth(Double.MAX_VALUE);
+        Label progress = new Label("Saving combined verdicts…");
+        progress.setStyle("-fx-font-size: 12px; -fx-text-fill: " + MUTED + ";");
+        outcomeArea.getChildren().addAll(bar, progress);
+
+        Task<ApplyOutcome> task = new Task<>() {
+            @Override protected ApplyOutcome call() {
+                List<EnsembleApplier.Applied> applied = EnsembleApplier.apply(r, methodName, candidates);
+                String modelName = EnsembleApplier.modelName(methodName, voters);
+                String runName = "Ensemble · " + modelName;
+                String version = EnsembleApplier.PROMPT_VERSION;
+
+                EvaluationRun run = ctx.evalRepo().findAll().stream()
+                    .filter(x -> runName.equals(x.getName())).findFirst().orElse(null);
+                Set<Long> toClear = new HashSet<>();
+                if (run == null) {
+                    run = new EvaluationRun(runName, "Combined verdicts by " + methodName + " over "
+                        + voters.size() + " models; weights learned from " + labelledCount + " labelled findings");
+                    ctx.evalRepo().save(run);
+                } else {
+                    toClear.addAll(ctx.evalRepo().findSampleFindingIds(run.getId()));
+                }
+                for (EnsembleApplier.Applied a : applied) toClear.add(a.findingId());
+
+                updateMessage("Removing earlier results of this combination…");
+                for (long id : toClear) ctx.llmRepo().deleteByFindingIdPromptVersionAndModel(id, version, modelName);
+
+                Map<Verdict, Integer> counts = new EnumMap<>(Verdict.class);
+                int labelled = 0;
+                int done = 0;
+                for (EnsembleApplier.Applied a : applied) {
+                    ctx.evalRepo().saveSampleFinding(run.getId(), a.findingId());
+                    LlmResult lr = new LlmResult();
+                    lr.setFindingId(a.findingId());
+                    lr.setEvaluationRunId(run.getId());
+                    lr.setLlmVerdict(a.verdict());
+                    lr.setConfidence(a.confidence());
+                    lr.setReasoning(EnsembleApplier.reasoning(a, voters, methodName, labelledCount));
+                    lr.setModelUsed(modelName);
+                    lr.setPromptVersion(version);
+                    lr.setCreatedAt(LocalDateTime.now());
+                    ctx.llmRepo().save(lr);
+                    counts.merge(a.verdict(), 1, Integer::sum);
+                    if (a.labelled()) labelled++;
+                    done++;
+                    if (done % 25 == 0 || done == applied.size()) {
+                        updateProgress(done, applied.size());
+                        updateMessage("Saved " + done + " of " + applied.size() + "…");
+                    }
+                }
+                ctx.flushDatabase();
+
+                List<PriorityRow> top = new ArrayList<>();
+                applied.stream()
+                    .filter(a -> !a.labelled())
+                    .sorted(Comparator.comparingDouble(EnsembleApplier.Applied::tpScore).reversed()
+                        .thenComparingLong(EnsembleApplier.Applied::findingId))
+                    .limit(25)
+                    .forEach(a -> top.add(new PriorityRow(a, ctx.findingRepo().findById(a.findingId()).orElse(null))));
+                return new ApplyOutcome(modelName, runName, applied.size(), labelled, counts, top);
+            }
+        };
+        bar.progressProperty().bind(task.progressProperty());
+        progress.textProperty().bind(task.messageProperty());
+        task.setOnSucceeded(e -> {
+            setBusy(false);
+            showOutcome(task.getValue(), voters, outcomeArea);
+        });
+        task.setOnFailed(e -> {
+            setBusy(false);
+            outcomeArea.getChildren().clear();
+            Label err = new Label("Could not save the combined verdicts: " + messageOf(task.getException()));
+            err.setWrapText(true);
+            err.setStyle("-fx-font-size: 12px; -fx-text-fill: " + RED + ";");
+            outcomeArea.getChildren().add(err);
+        });
+        startDaemon(task, "ensemble-apply");
+    }
+
+    private void showOutcome(ApplyOutcome o, List<Voter> voters, VBox area) {
+        area.getChildren().clear();
+        Label done = new Label("✓ Saved " + o.saved() + " combined verdicts as \"" + o.modelName() + "\"  —  "
+            + o.counts().getOrDefault(Verdict.TP, 0) + " TP · " + o.counts().getOrDefault(Verdict.FP, 0) + " FP · "
+            + o.counts().getOrDefault(Verdict.REVIEW, 0) + " REVIEW.  Evaluation run: \"" + o.runName() + "\".");
+        done.setWrapText(true);
+        done.setStyle("-fx-font-size: 12px; -fx-font-weight: bold; -fx-text-fill: " + GREEN_DIM + ";");
+        area.getChildren().add(done);
+
+        if (o.top().isEmpty()) {
+            Label none = new Label("Every finding these models triaged is already reviewed, so there is nothing new "
+                + "to rank. New scans triaged by the same models will get combined verdicts when you apply again.");
+            none.setWrapText(true);
+            none.setStyle("-fx-font-size: 12px; -fx-text-fill: " + MUTED + ";");
+            area.getChildren().add(none);
+            return;
+        }
+
+        Label head = new Label("Most likely real issues among the findings you have not reviewed yet");
+        head.setStyle("-fx-font-size: 13px; -fx-font-weight: bold; -fx-text-fill: " + TEXT + ";");
+        Label sub = new Label("Sorted by TP score, a good order to review them in. The score ranks findings "
+            + "(higher = more likely a real vulnerability); it is not a probability.");
+        sub.setStyle("-fx-font-size: 11px; -fx-text-fill: " + MUTED + ";");
+
+        GridPane g = new GridPane();
+        g.setHgap(16);
+        g.setVgap(6);
+        List<String> headers = new ArrayList<>(List.of("TP score", "Ensemble", "Votes", "Repository",
+            "File", "Rule"));
+        for (int c = 0; c < headers.size(); c++) {
+            Label h = new Label(headers.get(c));
+            h.setStyle("-fx-font-size: 11px; -fx-font-weight: bold; -fx-text-fill: " + MUTED + ";");
+            g.add(h, c, 0);
+        }
+        int row = 1;
+        for (PriorityRow pr : o.top()) {
+            EnsembleApplier.Applied a = pr.applied();
+            StringJoiner votesText = new StringJoiner(" / ");
+            for (Verdict v : a.votes()) votesText.add(v.name());
+            Finding f = pr.finding();
+            String file = f == null || f.getFilePath() == null ? "–"
+                : shortPath(f.getFilePath()) + (f.getLineNumber() != null ? ":" + f.getLineNumber() : "");
+            g.add(cell(f3(a.tpScore()), true), 0, row);
+            Label verdict = cell(a.verdict().name(), true);
+            verdict.setStyle(verdict.getStyle() + " -fx-font-weight: bold; -fx-text-fill: "
+                + (a.verdict() == Verdict.TP ? RED : a.verdict() == Verdict.FP ? GREEN : AMBER) + ";");
+            g.add(verdict, 1, row);
+            g.add(cell(votesText.toString(), true), 2, row);
+            g.add(cell(a.repository(), false), 3, row);
+            Label fileLbl = cell(file, false);
+            if (f != null && f.getFilePath() != null) fileLbl.setTooltip(new Tooltip(f.getFilePath()));
+            g.add(fileLbl, 4, row);
+            g.add(cell(f == null || f.getRuleId() == null ? "–" : f.getRuleId(), false), 5, row);
+            row++;
+        }
+        ScrollPane sp = new ScrollPane(g);
+        sp.setFitToHeight(true);
+        sp.setStyle("-fx-background-color: transparent; -fx-background: " + CARD + "; -fx-border-color: transparent;");
+
+        StringJoiner order = new StringJoiner(" / ");
+        for (Voter v : voters) order.add(v.id());
+        Label legend = new Label("Votes column order: " + order + ". Review these in the Review screen; "
+            + "every new label makes the next ensemble better.");
+        legend.setWrapText(true);
+        legend.setStyle("-fx-font-size: 11px; -fx-text-fill: " + MUTED + ";");
+        area.getChildren().addAll(head, sub, sp, legend);
+    }
+
+    /** Last three path segments, so long absolute paths stay readable. */
+    private static String shortPath(String path) {
+        String[] parts = path.replace('\\', '/').split("/");
+        int from = Math.max(0, parts.length - 3);
+        return (from > 0 ? "…/" : "") + String.join("/", Arrays.copyOfRange(parts, from, parts.length));
     }
 
     // ── Export ─────────────────────────────────────────────────────────────

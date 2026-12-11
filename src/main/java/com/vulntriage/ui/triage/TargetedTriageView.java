@@ -145,7 +145,9 @@ public class TargetedTriageView {
         // ── LLM backend ────────────────────────────────────────────────────
         Label connHeading = sectionHeading("LLM Backend");
 
-        Label providerLabel = new Label(ctx.triageStrategy().getModelName());
+        Label providerLabel = new Label();
+        // Bound, not copied: this view is kept alive between visits, so it must follow model changes in Settings
+        providerLabel.textProperty().bind(ctx.triageModelNameProperty());
         providerLabel.setStyle("-fx-font-size: 12px; -fx-text-fill: " + TEXT
             + "; -fx-background-color: " + SURFACE + "; -fx-padding: 6 10; "
             + "-fx-background-radius: 5; -fx-border-color: " + BORDER + "; -fx-border-radius: 5;");
@@ -153,6 +155,11 @@ public class TargetedTriageView {
 
         connectionStatus = new Label("Using: " + ctx.triageStrategy().getModelName());
         connectionStatus.setStyle("-fx-font-size: 11px; -fx-text-fill: " + GREEN + "; -fx-font-weight: bold;");
+        // An old "Connected — X ready" no longer applies once the model changes
+        ctx.triageModelNameProperty().addListener((obs, oldName, newName) -> {
+            connectionStatus.setText("Using: " + newName);
+            connectionStatus.setStyle("-fx-font-size: 11px; -fx-text-fill: " + GREEN + "; -fx-font-weight: bold;");
+        });
 
         Label settingsHint = new Label("Change provider in Settings.");
         settingsHint.setStyle("-fx-font-size: 10px; -fx-text-fill: " + MUTED + ";");
@@ -455,6 +462,7 @@ public class TargetedTriageView {
         TableColumn<TriageView.ResultRow, String> verdictCol  = resultCol("Verdict",    "verdict",       75);
         TableColumn<TriageView.ResultRow, String> confCol     = resultCol("Confidence", "confidence",    90);
         TableColumn<TriageView.ResultRow, String> versionCol  = resultCol("Version",    "promptVersion", 65);
+        TableColumn<TriageView.ResultRow, String> modelCol    = resultCol("Model",      "modelUsed",    130);
         TableColumn<TriageView.ResultRow, String> repoCol     = resultCol("Repository", "repoName",     130);
         TableColumn<TriageView.ResultRow, String> fileCol     = resultCol("File",       "filePath",     160);
         TableColumn<TriageView.ResultRow, String> ruleCol     = resultCol("Rule",       "ruleId",       150);
@@ -483,7 +491,7 @@ public class TargetedTriageView {
             }
         });
 
-        table.getColumns().addAll(verdictCol, confCol, versionCol, repoCol, fileCol, ruleCol, reasonCol);
+        table.getColumns().addAll(verdictCol, confCol, versionCol, modelCol, repoCol, fileCol, ruleCol, reasonCol);
 
         panel.getChildren().addAll(headingRow, table);
         return panel;
@@ -941,7 +949,7 @@ public class TargetedTriageView {
 
     private void showDetail(TriageView.ResultRow row) {
         Finding f   = ctx.findingRepo().findById(row.getFindingId()).orElse(null);
-        LlmResult l = ctx.llmRepo().findByFindingId(row.getFindingId()).orElse(null);
+        LlmResult l = TriageView.resultFor(ctx, row);
         if (f == null || l == null) return;
 
         Dialog<Void> dialog = new Dialog<>();

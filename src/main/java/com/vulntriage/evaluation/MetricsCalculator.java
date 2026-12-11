@@ -48,10 +48,24 @@ public class MetricsCalculator {
                                     ManualReviewRepository reviewRepo,
                                     EvaluationRepository evalRepo,
                                     java.util.Set<Long> validFindingIds) {
+        return compute(evaluationRunId, llmRepo, reviewRepo, evalRepo, validFindingIds, null);
+    }
+
+    /**
+     * Same, restricted to the results {@code resultFilter} accepts (null = all). A run can hold
+     * results from several models; filter to one so findings are not counted under the wrong model.
+     */
+    public EvaluationReport compute(long evaluationRunId,
+                                    LlmResultRepository llmRepo,
+                                    ManualReviewRepository reviewRepo,
+                                    EvaluationRepository evalRepo,
+                                    java.util.Set<Long> validFindingIds,
+                                    java.util.function.Predicate<LlmResult> resultFilter) {
 
         // Scope LLM results to this specific run (deduplicate by finding, keep latest).
         Map<Long, LlmResult> llmByFinding = new java.util.LinkedHashMap<>();
         for (LlmResult lr : llmRepo.findByEvaluationRunId(evaluationRunId)) {
+            if (resultFilter != null && !resultFilter.test(lr)) continue;
             llmByFinding.merge(lr.getFindingId(), lr,
                 (a, b) -> a.getId() > b.getId() ? a : b);
         }
