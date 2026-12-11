@@ -61,10 +61,8 @@ public class MainWindow {
         stage.setMaximized(false);
         stage.setMaximized(true);
         stage.show();
-        javafx.application.Platform.runLater(() -> {
-            WindowsDarkMode.apply(AppContext.getInstance().isDarkMode());
-            StartupCheckDialog.show(stage);
-        });
+        javafx.application.Platform.runLater(() ->
+            WindowsDarkMode.apply(AppContext.getInstance().isDarkMode()));
 
         // Base stylesheet — always loaded (column separators, shared overrides)
         java.net.URL appCssUrl = getClass().getResource("/app.css");
@@ -151,6 +149,7 @@ public class MainWindow {
             {"⊚", "Triage Results"},
             {"⬡", "Workflows"},
             {"≡", "Evaluate"},
+            {"∑", "Ensemble"},
             {"⊛", "Case Review"},
             {"⚙", "Settings"}
         };
@@ -216,7 +215,7 @@ public class MainWindow {
     // ── Navigation ─────────────────────────────────────────────────────────
 
     private static final java.util.Set<String> NO_CACHE =
-        java.util.Set.of("Dashboard", "Findings", "Review", "Evaluate", "Case Review");
+        java.util.Set.of("Dashboard", "Findings", "Review", "Evaluate", "Ensemble", "Case Review");
 
     private Node triageViewNode;
 
@@ -263,6 +262,7 @@ public class MainWindow {
             case "Triage Results" -> new TriageView().build();
             case "Workflows"      -> new WorkflowView().build();
             case "Evaluate"       -> new EvaluationView().build();
+            case "Ensemble"       -> new com.vulntriage.ui.ensemble.EnsembleView().build();
             case "Case Review"    -> new FinalReviewView().build();
             case "Prompts"        -> new PromptsView().build();
             case "Settings"       -> new SettingsView().build();

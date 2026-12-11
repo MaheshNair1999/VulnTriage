@@ -159,12 +159,9 @@ public class WorkflowStepFactory {
             return new MockTriageStrategy();
         }
 
-        OllamaTriageStrategy strategy = new OllamaTriageStrategy(url, model);
-        if (strategy.isAvailable()) {
-            return strategy;
-        }
-
-        // Fall back to mock if Ollama is not reachable at runtime
-        return new MockTriageStrategy();
+        // A model was configured: never silently substitute mock verdicts — they would be
+        // saved as experiment data. If Ollama is unreachable, TriageStage checks
+        // isAvailable() and fails the run with a clear "backend not available" message.
+        return new OllamaTriageStrategy(url, model);
     }
 }

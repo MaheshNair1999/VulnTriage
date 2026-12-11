@@ -32,22 +32,6 @@ public class Main extends Application {
 
         javafx.scene.Scene scene = selector.build(primaryStage);
 
-        java.nio.file.Path log = java.nio.file.Path.of(
-            System.getProperty("user.home"), "vt_input_log.txt");
-
-        scene.addEventFilter(javafx.scene.input.MouseEvent.ANY, e -> {
-            try { java.nio.file.Files.writeString(log,
-                "MOUSE " + e.getEventType() + " at " + (int)e.getSceneX() + "," + (int)e.getSceneY() + "\n",
-                java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
-            } catch (Exception ignored) {}
-        });
-        scene.addEventFilter(javafx.scene.input.KeyEvent.ANY, e -> {
-            try { java.nio.file.Files.writeString(log,
-                "KEY " + e.getEventType() + " " + e.getCode() + "\n",
-                java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
-            } catch (Exception ignored) {}
-        });
-
         primaryStage.setScene(scene);
         primaryStage.show();
         primaryStage.requestFocus();

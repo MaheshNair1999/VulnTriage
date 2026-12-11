@@ -48,9 +48,10 @@ public class StratifiedSampler {
         if (targetSize <= 0)                        return Collections.emptyList();
         if (findings.size() <= targetSize)          return new ArrayList<>(findings);
 
-        // Step 1: group by stratum
+        // Step 1: group by stratum (sorted map → stratum order is stable, so a seeded
+        // sampler gives the same sample for the same input on every run)
         Map<String, List<Finding>> strata = findings.stream()
-            .collect(Collectors.groupingBy(this::stratumKey));
+            .collect(Collectors.groupingBy(this::stratumKey, java.util.TreeMap::new, Collectors.toList()));
 
         int total = findings.size();
         List<Finding> sample = new ArrayList<>();

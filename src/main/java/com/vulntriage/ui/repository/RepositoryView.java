@@ -102,7 +102,7 @@ public class RepositoryView {
         Region spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
 
-        Button addBtn   = primaryBtn("＋  Add Repository");
+        Button addBtn   = primaryBtn("+  Add Repository");
         Button cloneBtn = secondaryBtn("⬇  Clone from GitHub");
         scanBtn = secondaryBtn("▶  Scan Selected");
         stopBtn = dangerBtn("■  Stop Scan");

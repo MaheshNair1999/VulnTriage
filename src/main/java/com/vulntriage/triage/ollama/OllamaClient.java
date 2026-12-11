@@ -28,6 +28,13 @@ public class OllamaClient {
 
     private static final Logger log = LoggerFactory.getLogger(OllamaClient.class);
 
+    /** Context window in tokens. Override with -Dvulntriage.ollama.numCtx=16384 on larger GPUs. */
+    static final int    NUM_CTX                = Integer.getInteger("vulntriage.ollama.numCtx", 8192);
+    /** Tokens kept free for the model's JSON answer when checking prompt size. */
+    static final int    RESPONSE_TOKEN_RESERVE = 512;
+    static final int    SEED                   = 42;
+    static final String KEEP_ALIVE             = "5m";
+
     private final String     baseUrl;
     private final String     model;
     private final HttpClient http;
@@ -52,21 +59,14 @@ public class OllamaClient {
      */
     public String generate(String prompt, int timeoutSeconds) {
         try {
-            // Build request body
-            ObjectNode body = mapper.createObjectNode();
-            body.put("model",      model);
-            body.put("prompt",     prompt);
-            body.put("stream",     false);   // get full response at once, not streamed tokens
-            body.put("keep_alive", 0);       // unload model from VRAM immediately after response
-                                             // prevents VRAM accumulation across findings
+            int estTokens = estimateTokens(prompt);
+            if (estTokens > NUM_CTX - RESPONSE_TOKEN_RESERVE) {
+                log.warn("Prompt for model {} is ~{} tokens; context window is {}. Ollama will drop part "
+                    + "of the prompt. Raise -Dvulntriage.ollama.numCtx if VRAM allows.",
+                    model, estTokens, NUM_CTX);
+            }
 
-            // Cap context window to reduce VRAM per request
-            // Default is 4096+ tokens which keeps too much on GPU across calls
-            ObjectNode options = mapper.createObjectNode();
-            options.put("num_ctx", 2048);
-            body.set("options", options);
-
-            String requestBody = mapper.writeValueAsString(body);
+            String requestBody = mapper.writeValueAsString(buildRequestBody(prompt));
 
             HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create(baseUrl + "/api/generate"))
@@ -112,6 +112,39 @@ public class OllamaClient {
             throw new TriageException(
                 "Failed to communicate with Ollama at " + baseUrl + ": " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * Builds the /api/generate request body. Package-private for tests.
+     *
+     * <ul>
+     *   <li>num_ctx — context window. Context-enriched prompts (v2.0) carry up to ~190 source
+     *       lines; at the old 2048 cap about a third of them overflowed and Ollama silently
+     *       dropped part of the prompt.</li>
+     *   <li>temperature 0 + fixed seed — deterministic output, so runs are reproducible and
+     *       differences between models are not sampling noise.</li>
+     *   <li>keep_alive — keep the model loaded between findings instead of reloading it for
+     *       every request (KV cache is sized once per load, so VRAM does not grow).</li>
+     * </ul>
+     */
+    ObjectNode buildRequestBody(String prompt) {
+        ObjectNode body = mapper.createObjectNode();
+        body.put("model",      model);
+        body.put("prompt",     prompt);
+        body.put("stream",     false);   // get full response at once, not streamed tokens
+        body.put("keep_alive", KEEP_ALIVE);
+
+        ObjectNode options = mapper.createObjectNode();
+        options.put("num_ctx",     NUM_CTX);
+        options.put("temperature", 0);
+        options.put("seed",        SEED);
+        body.set("options", options);
+        return body;
+    }
+
+    /** Rough token estimate (~3.5 chars per token for code-heavy prompts). */
+    static int estimateTokens(String prompt) {
+        return prompt == null ? 0 : (int) Math.ceil(prompt.length() / 3.5);
     }
 
     /**

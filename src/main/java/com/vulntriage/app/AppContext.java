@@ -106,6 +106,11 @@ public class AppContext {
     public PromptTemplateRepository promptTemplateRepo() { return promptTemplateRepo; }
     public FinalReviewRepository    finalReviewRepo()    { return finalReviewRepo; }
 
+    /** Read-only access for the ensemble analysis, over the open project's shared connection. */
+    public com.vulntriage.repository.api.EnsembleDataReader ensembleDataReader() {
+        return new com.vulntriage.repository.sqlite.SQLiteEnsembleDataReader();
+    }
+
     // ── Triage strategy ────────────────────────────────────────────────────
 
     public TriageStrategy triageStrategy() { return triageStrategy; }

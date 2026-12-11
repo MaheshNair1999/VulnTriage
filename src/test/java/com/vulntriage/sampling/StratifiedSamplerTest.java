@@ -106,4 +106,14 @@ class StratifiedSamplerTest {
         assertTrue(categoryCounts.containsKey("sql_injection"), "SQL should be in sample");
         assertTrue(categoryCounts.containsKey("csrf"),          "CSRF should be in sample");
     }
+
+    @Test
+    void sample_sameSeed_separateInstances_pickSameFindings() {
+        // Ensemble runs triage the same sample once per model; each run builds its own sampler.
+        List<Long> a = new StratifiedSampler(42L).sample(buildDataset(), 20).stream()
+            .map(Finding::getId).sorted().toList();
+        List<Long> b = new StratifiedSampler(42L).sample(buildDataset(), 20).stream()
+            .map(Finding::getId).sorted().toList();
+        assertEquals(a, b);
+    }
 }

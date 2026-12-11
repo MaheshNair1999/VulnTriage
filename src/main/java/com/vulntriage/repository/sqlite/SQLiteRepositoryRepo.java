@@ -88,14 +88,48 @@ public class SQLiteRepositoryRepo implements RepositoryRepo {
 
     @Override
     public void delete(long id) {
-        // Soft-delete: mark hidden so findings keep their FK reference
         synchronized (conn) {
-        try (PreparedStatement ps = conn.prepareStatement(
-                "UPDATE repositories SET hidden = 1 WHERE id = ?")) {
-            ps.setLong(1, id);
-            ps.executeUpdate();
+        try {
+            conn.setAutoCommit(false);
+            // Delete in FK dependency order: child rows first, then findings, then scan_runs, then repository
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "DELETE FROM case_flags WHERE finding_id IN (SELECT id FROM findings WHERE repository_id = ?)")) {
+                ps.setLong(1, id); ps.executeUpdate();
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "DELETE FROM final_reviews WHERE finding_id IN (SELECT id FROM findings WHERE repository_id = ?)")) {
+                ps.setLong(1, id); ps.executeUpdate();
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "DELETE FROM manual_reviews WHERE finding_id IN (SELECT id FROM findings WHERE repository_id = ?)")) {
+                ps.setLong(1, id); ps.executeUpdate();
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "DELETE FROM evaluation_samples WHERE finding_id IN (SELECT id FROM findings WHERE repository_id = ?)")) {
+                ps.setLong(1, id); ps.executeUpdate();
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "DELETE FROM llm_results WHERE finding_id IN (SELECT id FROM findings WHERE repository_id = ?)")) {
+                ps.setLong(1, id); ps.executeUpdate();
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "DELETE FROM findings WHERE repository_id = ?")) {
+                ps.setLong(1, id); ps.executeUpdate();
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "DELETE FROM scan_runs WHERE repository_id = ?")) {
+                ps.setLong(1, id); ps.executeUpdate();
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "DELETE FROM repositories WHERE id = ?")) {
+                ps.setLong(1, id); ps.executeUpdate();
+            }
+            conn.commit();
         } catch (SQLException e) {
-            throw new RuntimeException("Failed to hide repository id=" + id, e);
+            try { conn.rollback(); } catch (SQLException ignored) {}
+            throw new RuntimeException("Failed to delete repository id=" + id, e);
+        } finally {
+            try { conn.setAutoCommit(true); } catch (SQLException ignored) {}
         }
         }
     }

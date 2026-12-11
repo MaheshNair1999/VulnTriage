@@ -131,6 +131,41 @@ public class SQLiteLlmResultRepository implements LlmResultRepository {
     }
 
     @Override
+    public Optional<LlmResult> findByFindingIdPromptVersionAndModel(long findingId, String promptVersion,
+                                                                    String modelUsed) {
+        synchronized (conn) {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT * FROM llm_results WHERE finding_id=? AND prompt_version=? AND model_used=? "
+                    + "ORDER BY id DESC LIMIT 1")) {
+                ps.setLong  (1, findingId);
+                ps.setString(2, promptVersion);
+                ps.setString(3, modelUsed);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) return Optional.of(map(rs));
+                }
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to find LLM result for finding+version+model", e);
+            }
+        }
+        return Optional.empty();
+    }
+
+    @Override
+    public void deleteByFindingIdPromptVersionAndModel(long findingId, String promptVersion, String modelUsed) {
+        synchronized (conn) {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "DELETE FROM llm_results WHERE finding_id=? AND prompt_version=? AND model_used=?")) {
+                ps.setLong  (1, findingId);
+                ps.setString(2, promptVersion);
+                ps.setString(3, modelUsed);
+                ps.executeUpdate();
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to delete LLM result for finding+version+model", e);
+            }
+        }
+    }
+
+    @Override
     public List<LlmResult> findAllByPromptVersion(String promptVersion) {
         List<LlmResult> list = new ArrayList<>();
         try (PreparedStatement ps = conn.prepareStatement(

@@ -37,20 +37,22 @@ class CachingFindingRepositoryTest {
         assertEquals(1, delegate.findByRepositoryIdCount);
     }
 
+    // The list cache was removed (OOM at 1M findings) — every call must hit the delegate
+    // so results are never stale and full finding lists are never held in memory.
     @Test
-    void findByRepositoryId_secondCallSameId_delegateNotInvokedAgain() {
+    void findByRepositoryId_secondCallSameId_delegateInvokedAgain() {
         cache.findByRepositoryId(1L);
         cache.findByRepositoryId(1L);
-        assertEquals(1, delegate.findByRepositoryIdCount, "Cache should serve second call");
+        assertEquals(2, delegate.findByRepositoryIdCount, "Passthrough: no list caching");
     }
 
     @Test
-    void findByRepositoryId_differentIds_eachIdQueriedOnce() {
+    void findByRepositoryId_differentIds_everyCallDelegated() {
         cache.findByRepositoryId(1L);
         cache.findByRepositoryId(2L);
         cache.findByRepositoryId(1L);
         cache.findByRepositoryId(2L);
-        assertEquals(2, delegate.findByRepositoryIdCount, "One delegate call per distinct repo id");
+        assertEquals(4, delegate.findByRepositoryIdCount, "Passthrough: one delegate call per call");
     }
 
     @Test

@@ -49,6 +49,9 @@ public class TargetedTriageView {
 
     private final AppContext ctx = AppContext.getInstance();
 
+    /** Fixed sampling seed so repeated runs (e.g. one per model) draw the same sample. */
+    private static final long SAMPLE_SEED = 42L;
+
     // ── Filter controls ────────────────────────────────────────────────────
     private ComboBox<String>        scannerBox;
     private ComboBox<String>        repoBox;
@@ -568,15 +571,17 @@ public class TargetedTriageView {
                 return;
             }
             if (targetSize < matchedFindings.size()) {
-                sample = new StratifiedSampler().sample(matchedFindings, targetSize);
+                // Fixed seed + id-sorted input: the same filter and sample size always give
+                // the same sample, so different models can be compared on identical findings.
+                List<Finding> sortedById = new ArrayList<>(matchedFindings);
+                sortedById.sort(java.util.Comparator.comparingLong(Finding::getId));
+                sample = new StratifiedSampler(SAMPLE_SEED).sample(sortedById, targetSize);
             } else {
                 sample = new ArrayList<>(matchedFindings);
             }
         } else {
             sample = new ArrayList<>(matchedFindings);
         }
-        final List<Finding> finalSample = sample;
-
         final String finalRunName = runName;
         EvaluationRun existingRun = (!forceRetriage)
             ? ctx.evalRepo().findAll().stream()
@@ -584,6 +589,17 @@ public class TargetedTriageView {
                 .findFirst()
                 .orElse(null)
             : null;
+
+        // Resuming an existing run: triage the run's saved sample, not a freshly drawn one
+        if (existingRun != null) {
+            List<Finding> saved = ctx.evalRepo().findSampleFindingIds(existingRun.getId()).stream()
+                .map(id -> ctx.findingRepo().findById(id))
+                .flatMap(java.util.Optional::stream)
+                .collect(Collectors.toList());
+            if (!saved.isEmpty()) sample = saved;
+        }
+        final List<Finding> finalSample = sample;
+
         if (existingRun == null) {
             EvaluationRun newRun = new EvaluationRun(runName,
                 "Targeted triage — prompt " + promptVersion + " on " + sample.size() + " findings");
@@ -594,12 +610,17 @@ public class TargetedTriageView {
         final EvaluationRun run = existingRun;
 
         TriageStrategy strategy = resolveStrategy();
+        final String modelName = strategy.getModelName();
 
+        // Resume is per (prompt version, model) so several models can triage the same
+        // findings with the same prompt — required for ensemble experiments.
         long alreadyDone = forceRetriage ? 0 : finalSample.stream()
-            .filter(f -> ctx.llmRepo().findByFindingIdAndPromptVersion(f.getId(), promptVersion).isPresent())
+            .filter(f -> ctx.llmRepo()
+                .findByFindingIdPromptVersionAndModel(f.getId(), promptVersion, modelName).isPresent())
             .count();
         String startMsg = !forceRetriage && alreadyDone > 0
-            ? "Resuming — " + alreadyDone + " already triaged with " + promptVersion + ", "
+            ? "Resuming — " + alreadyDone + " already triaged with " + promptVersion
+                + " by " + modelName + ", "
                 + (finalSample.size() - alreadyDone) + " remaining…"
             : "Starting targeted triage on " + finalSample.size() + " findings…";
 
@@ -614,6 +635,8 @@ public class TargetedTriageView {
         final Map<Long, String> repoNameSnap = new HashMap<>(findingRepoName);
         final Map<Long, String> repoPathSnap = new HashMap<>(repoLocalPathById);
         final int delayMs = com.vulntriage.config.AppConfig.getInstance().getTriageDelayMs();
+        // Counts findings whose source file could not be found (prompt then says "(source context not available)")
+        final java.util.concurrent.atomic.AtomicInteger missingContext = new java.util.concurrent.atomic.AtomicInteger();
 
         currentTask = new Task<>() {
             @Override
@@ -623,13 +646,15 @@ public class TargetedTriageView {
                 for (Finding finding : finalSample) {
                     if (isCancelled()) break;
 
-                    // Force re-triage: wipe same-version results so we save fresh (other versions untouched)
-                    if (forceRetriage) ctx.llmRepo().deleteByFindingIdAndPromptVersion(finding.getId(), promptVersion);
+                    // Force re-triage: wipe this model's same-version results so we save fresh
+                    // (other versions and other models' results are untouched)
+                    if (forceRetriage) ctx.llmRepo()
+                        .deleteByFindingIdPromptVersionAndModel(finding.getId(), promptVersion, modelName);
 
-                    // Crash resume — skip only if a result for this exact prompt version already exists
+                    // Crash resume — skip only if this model already has a result for this prompt version
                     if (!forceRetriage) {
                         java.util.Optional<LlmResult> sameVer = ctx.llmRepo()
-                            .findByFindingIdAndPromptVersion(finding.getId(), promptVersion);
+                            .findByFindingIdPromptVersionAndModel(finding.getId(), promptVersion, modelName);
                         if (sameVer.isPresent()) {
                             LlmResult existing = sameVer.get();
                             TriageView.ResultRow row = new TriageView.ResultRow(
@@ -662,7 +687,8 @@ public class TargetedTriageView {
                         String base = !reposBase.isBlank()
                             ? reposBase
                             : repoPathSnap.getOrDefault(finding.getRepositoryId(), "");
-                        if (!base.isBlank()) sourceCtx = readSourceContext(base, finding);
+                        sourceCtx = readSourceContext(base, finding);
+                        if (sourceCtx == null) missingContext.incrementAndGet();
                     }
 
                     TriageView.ResultRow row = null;
@@ -740,7 +766,11 @@ public class TargetedTriageView {
 
         currentTask.setOnSucceeded(e -> Platform.runLater(() -> {
             triagingIds.forEach(id -> ctx.setTriageRunning(id, false));
-            setRunningState(false, "Done. " + resultRows.size() + " findings triaged — check Evaluate for metrics.");
+            String ctxWarn = missingContext.get() > 0
+                ? "  Warning: source file not found for " + missingContext.get()
+                    + " finding(s) — check Repos Base Path."
+                : "";
+            setRunningState(false, "Done. " + resultRows.size() + " findings triaged — check Evaluate for metrics." + ctxWarn);
         }));
         currentTask.setOnFailed(e -> Platform.runLater(() -> {
             triagingIds.forEach(id -> ctx.setTriageRunning(id, false));
@@ -875,18 +905,13 @@ public class TargetedTriageView {
      */
     private String readSourceContext(String reposBase, Finding finding) {
         try {
-            String relPath = finding.getFilePath();
-            if (relPath == null) return null;
-            String clean = relPath.replaceAll("^[/\\\\]+", "");
-            java.nio.file.Path candidate = java.nio.file.Paths.get(reposBase, clean);
-            if (!java.nio.file.Files.exists(candidate)) {
-                String[] parts = clean.replace('\\', '/').split("/", 2);
-                if (parts.length == 2)
-                    candidate = java.nio.file.Paths.get(reposBase, parts[1]);
-            }
-            if (!java.nio.file.Files.exists(candidate)) return null;
+            java.util.Optional<java.nio.file.Path> resolved =
+                com.vulntriage.triage.SourcePathResolver.resolve(reposBase, finding.getFilePath());
+            if (resolved.isEmpty()) return null;
 
-            List<String> lines = java.nio.file.Files.readAllLines(candidate);
+            // Lenient decoding: a stray non-UTF-8 byte must not drop the whole context
+            List<String> lines = List.of(new String(java.nio.file.Files.readAllBytes(resolved.get()),
+                    java.nio.charset.StandardCharsets.UTF_8).split("\\R", -1));
             int flagged = finding.getLineNumber() != null ? finding.getLineNumber() - 1 : 0;
             int total   = lines.size();
 

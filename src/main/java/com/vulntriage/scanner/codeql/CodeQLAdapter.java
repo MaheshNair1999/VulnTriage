@@ -61,7 +61,7 @@ public class CodeQLAdapter implements ScannerAdapter {
         try {
             // Step 1: create database
             runCommand(
-                List.of("codeql", "database", "create",
+                List.of(codeqlPath(), "database", "create",
                     dbDir.toAbsolutePath().toString(),
                     "--language=" + language,
                     "--source-root=" + repositoryPath,
@@ -74,7 +74,7 @@ public class CodeQLAdapter implements ScannerAdapter {
             // Step 2: analyze
             String querySuite = "codeql/" + language + "-queries:codeql-suites/" + language + "-security-extended.qls";
             runCommand(
-                List.of("codeql", "database", "analyze",
+                List.of(codeqlPath(), "database", "analyze",
                     dbDir.toAbsolutePath().toString(),
                     querySuite,
                     "--format=sarif-latest",
@@ -109,7 +109,7 @@ public class CodeQLAdapter implements ScannerAdapter {
     @Override
     public boolean isAvailable() {
         try {
-            Process p = new ProcessBuilder("codeql", "version")
+            Process p = new ProcessBuilder(codeqlPath(), "version")
                 .redirectErrorStream(true)
                 .start();
             return p.waitFor(5, TimeUnit.SECONDS) && p.exitValue() == 0;
@@ -120,13 +120,50 @@ public class CodeQLAdapter implements ScannerAdapter {
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
+    // Cached after first resolution so `which` only runs once
+    private static volatile String resolvedCodeqlPath = null;
+
+    /**
+     * Resolves the codeql executable. On Linux/Mac a JVM launched from a file
+     * manager inherits a minimal PATH (PATH additions in ~/.bashrc are not
+     * applied), so probe common install locations after `which`.
+     */
+    private static String codeqlPath() {
+        if (resolvedCodeqlPath != null) return resolvedCodeqlPath;
+        if (System.getProperty("os.name", "").toLowerCase().contains("win")) {
+            resolvedCodeqlPath = "codeql";
+            return resolvedCodeqlPath;
+        }
+        String found = null;
+        try {
+            Process p = new ProcessBuilder("which", "codeql").redirectErrorStream(true).start();
+            String out = new String(p.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).trim();
+            if (p.waitFor(5, TimeUnit.SECONDS) && p.exitValue() == 0 && !out.isEmpty()) found = out;
+        } catch (Exception ignored) { }
+        if (found == null) {
+            String home = System.getProperty("user.home", "");
+            for (String candidate : List.of(
+                    home + "/tools/codeql/codeql/codeql",
+                    home + "/codeql/codeql",
+                    home + "/.local/bin/codeql",
+                    "/opt/codeql/codeql",
+                    "/usr/local/bin/codeql",
+                    "/usr/bin/codeql")) {
+                java.io.File cf = new java.io.File(candidate);
+                if (cf.isFile() && cf.canExecute()) { found = candidate; break; }
+            }
+        }
+        resolvedCodeqlPath = (found != null) ? found : "codeql";
+        return resolvedCodeqlPath;
+    }
+
     private void runCommand(List<String> cmd, String label, int timeoutSeconds) throws Exception {
         log.info("Running: {}", String.join(" ", cmd));
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.redirectErrorStream(true);
         Process process = pb.start();
 
-        List<String> outputLines = new ArrayList<>();
+        List<String> outputLines = java.util.Collections.synchronizedList(new ArrayList<>());
         Thread reader = new Thread(() -> {
             try (BufferedReader br = new BufferedReader(
                     new InputStreamReader(process.getInputStream()))) {

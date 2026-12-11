@@ -22,11 +22,13 @@ public class SampleStage extends AbstractPipelineStage {
 
     private final int             targetSampleSize;
     private final StratifiedSampler sampler;
+    private static final long SAMPLE_SEED = 42L;
 
     public SampleStage(List<PipelineObserver> observers, int targetSampleSize) {
         super(observers);
         this.targetSampleSize = targetSampleSize;
-        this.sampler          = new StratifiedSampler();
+        // Fixed seed: the same findings always give the same sample (reproducible experiments)
+        this.sampler          = new StratifiedSampler(SAMPLE_SEED);
     }
 
     @Override
@@ -45,7 +47,9 @@ public class SampleStage extends AbstractPipelineStage {
             return;
         }
 
-        List<Finding> sample = sampler.sample(all, targetSampleSize);
+        List<Finding> sorted = new java.util.ArrayList<>(all);
+        sorted.sort(java.util.Comparator.comparingLong(Finding::getId)); // stable input order for the seeded sampler
+        List<Finding> sample = sampler.sample(sorted, targetSampleSize);
 
         log.info("SampleStage: {} findings → {} sample (target {})",
             all.size(), sample.size(), targetSampleSize);

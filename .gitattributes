@@ -1,1 +1,17 @@
+# Normalize line endings: store LF in the repo, so Linux and Windows don't fight
+* text=auto eol=lf
+
+# Windows scripts must keep CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binaries
+*.jar binary
+*.png binary
+*.jpg binary
+*.ico binary
+*.db binary
+
+# Large release archive is stored in Git LFS
 *.zip filter=lfs diff=lfs merge=lfs -text

@@ -27,6 +27,25 @@ public interface LlmResultRepository {
             .reduce((a, b) -> b);
     }
 
+    /**
+     * Returns the most recent result for a finding produced by one specific model
+     * with one specific prompt version. Used for crash-resume so that several
+     * models can triage the same findings with the same prompt (ensemble runs).
+     */
+    default Optional<LlmResult> findByFindingIdPromptVersionAndModel(long findingId, String promptVersion,
+                                                                     String modelUsed) {
+        return findAll().stream()
+            .filter(r -> r.getFindingId() == findingId
+                && promptVersion.equals(r.getPromptVersion())
+                && modelUsed.equals(r.getModelUsed()))
+            .reduce((a, b) -> b);
+    }
+
+    /** Delete results for a finding from one model + prompt version only (targeted force re-triage). */
+    default void deleteByFindingIdPromptVersionAndModel(long findingId, String promptVersion, String modelUsed) {
+        throw new UnsupportedOperationException("deleteByFindingIdPromptVersionAndModel not implemented");
+    }
+
     /** Delete all LLM results for a finding across all runs (used by regular triage). */
     void deleteByFindingId(long findingId);
 

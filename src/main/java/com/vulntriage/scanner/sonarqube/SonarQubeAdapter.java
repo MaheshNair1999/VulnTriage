@@ -41,6 +41,13 @@ public class SonarQubeAdapter implements ScannerAdapter {
 
     private static final Logger log = LoggerFactory.getLogger(SonarQubeAdapter.class);
 
+    /** Lines shown before/after the flagged range in a snippet. */
+    static final int SNIPPET_CONTEXT_LINES = 3;
+    /** Longest flagged range copied into a snippet. */
+    static final int MAX_FLAGGED_LINES     = 20;
+    /** api/issues/search cannot page past 10,000 results. */
+    private static final int MAX_SEARCHABLE_ISSUES = 10_000;
+
     private final String serverUrl;
     private final String token;
     private final ObjectMapper mapper = new ObjectMapper();
@@ -67,7 +74,7 @@ public class SonarQubeAdapter implements ScannerAdapter {
         String ceTaskId = runSonarScanner(repositoryPath, projectKey, config.getTimeoutSeconds());
         waitForAnalysis(ceTaskId);
 
-        List<RawFinding> findings = fetchIssues(projectKey);
+        List<RawFinding> findings = fetchIssues(projectKey, repositoryPath);
         log.info("SonarQube scan complete: {} issues fetched", findings.size());
         return findings;
     }
@@ -82,7 +89,7 @@ public class SonarQubeAdapter implements ScannerAdapter {
         try {
             List<String> cmd = isWindows()
                 ? List.of("cmd", "/c", "sonar-scanner", "--version")
-                : List.of("sonar-scanner", "--version");
+                : List.of(scannerPath(), "--version");
             Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
             return p.waitFor(5, TimeUnit.SECONDS) && p.exitValue() == 0;
         } catch (Exception e) {
@@ -149,7 +156,7 @@ public class SonarQubeAdapter implements ScannerAdapter {
                 "-Dsonar.token="        + token,
                 "-Dsonar.scm.disabled=true",
                 "-Dsonar.exclusions=**/.git/**,**/*.png,**/*.jpg,**/*.jpeg,**/*.gif,**/*.ico,**/*.pack,**/*.idx")
-            : List.of("sonar-scanner",
+            : List.of(scannerPath(),
                 "-Dsonar.projectKey="   + projectKey,
                 "-Dsonar.sources=.",
                 "-Dsonar.host.url="     + serverUrl,
@@ -258,7 +265,39 @@ public class SonarQubeAdapter implements ScannerAdapter {
         return System.getProperty("os.name", "").toLowerCase().contains("win");
     }
 
-    private List<RawFinding> fetchIssues(String projectKey) {
+    // Cached after first resolution so `which` only runs once
+    private static volatile String resolvedScannerPath = null;
+
+    /**
+     * Resolves the sonar-scanner executable on Linux/Mac. A JVM launched from a
+     * file manager inherits a minimal PATH that often excludes ~/.local/bin, so
+     * probe common install locations after `which`. Windows uses cmd /c instead.
+     */
+    private static String scannerPath() {
+        if (resolvedScannerPath != null) return resolvedScannerPath;
+        String found = null;
+        try {
+            Process p = new ProcessBuilder("which", "sonar-scanner").redirectErrorStream(true).start();
+            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
+            if (p.waitFor(5, TimeUnit.SECONDS) && p.exitValue() == 0 && !out.isEmpty()) found = out;
+        } catch (Exception ignored) { }
+        if (found == null) {
+            String home = System.getProperty("user.home", "");
+            for (String candidate : List.of(
+                    home + "/.local/bin/sonar-scanner",
+                    home + "/sonar-scanner/bin/sonar-scanner",
+                    "/opt/sonar-scanner/bin/sonar-scanner",
+                    "/usr/local/bin/sonar-scanner",
+                    "/usr/bin/sonar-scanner")) {
+                java.io.File cf = new java.io.File(candidate);
+                if (cf.isFile() && cf.canExecute()) { found = candidate; break; }
+            }
+        }
+        resolvedScannerPath = (found != null) ? found : "sonar-scanner";
+        return resolvedScannerPath;
+    }
+
+    private List<RawFinding> fetchIssues(String projectKey, String repositoryPath) {
         List<RawFinding> findings = new ArrayList<>();
         HttpClient client = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(15))
@@ -271,12 +310,7 @@ public class SonarQubeAdapter implements ScannerAdapter {
         int pageSize = 500;
 
         while (true) {
-            String url = serverUrl + "/api/issues/search"
-                + "?projectKeys=" + projectKey
-                + "&types=VULNERABILITY,BUG,CODE_SMELL"
-                + "&resolved=false"
-                + "&ps=" + pageSize
-                + "&p=" + page;
+            String url = issuesSearchUrl(serverUrl, projectKey, page, pageSize);
 
             try {
                 HttpRequest request = HttpRequest.newBuilder()
@@ -300,13 +334,18 @@ public class SonarQubeAdapter implements ScannerAdapter {
 
                 for (JsonNode issue : issues) {
                     try {
-                        findings.add(parseIssue(issue, projectKey));
+                        findings.add(parseIssue(issue, projectKey, repositoryPath));
                     } catch (Exception e) {
                         log.warn("Skipping malformed SonarQube issue: {}", e.getMessage());
                     }
                 }
 
                 if (findings.size() >= total || issues.isEmpty()) break;
+                if ((long) (page + 1) * pageSize > MAX_SEARCHABLE_ISSUES) {
+                    log.warn("SonarQube project '{}' has {} issues; the API returns at most {}. "
+                        + "Remaining issues were not fetched.", projectKey, total, MAX_SEARCHABLE_ISSUES);
+                    break;
+                }
                 page++;
 
             } catch (ScannerException e) {
@@ -319,7 +358,21 @@ public class SonarQubeAdapter implements ScannerAdapter {
         return findings;
     }
 
-    private RawFinding parseIssue(JsonNode issue, String projectKey) {
+    /**
+     * Builds the issue search URL. The project filter is {@code projects}: SonarQube 26.x has no
+     * {@code projectKeys} parameter and silently ignores it, which returned the issues of
+     * <em>every</em> project on the server (e.g. taiga-back issues stored under Netbox).
+     */
+    static String issuesSearchUrl(String serverUrl, String projectKey, int page, int pageSize) {
+        return serverUrl + "/api/issues/search"
+            + "?projects=" + java.net.URLEncoder.encode(projectKey, StandardCharsets.UTF_8)
+            + "&types=VULNERABILITY,BUG,CODE_SMELL"
+            + "&resolved=false"
+            + "&ps=" + pageSize
+            + "&p=" + page;
+    }
+
+    static RawFinding parseIssue(JsonNode issue, String projectKey, String repositoryPath) {
         RawFinding f = new RawFinding();
         f.setSource("SONARQUBE");
 
@@ -338,6 +391,11 @@ public class SonarQubeAdapter implements ScannerAdapter {
         int line = issue.path("line").asInt(0);
         if (line > 0) f.setLineNumber(line);
 
+        // The issues API returns no source code, so read the flagged lines from the scanned repo
+        int endLine = issue.path("textRange").path("endLine").asInt(line);
+        String snippet = readSnippet(repositoryPath, filePath, line, endLine);
+        if (snippet != null) f.setCodeSnippet(snippet);
+
         // Extract CWE from tags if present
         JsonNode tags = issue.path("tags");
         if (tags.isArray()) {
@@ -351,6 +409,35 @@ public class SonarQubeAdapter implements ScannerAdapter {
         }
 
         return f;
+    }
+
+    /**
+     * Returns the flagged lines plus {@value #SNIPPET_CONTEXT_LINES} lines either side, flagged
+     * lines marked with ">>> " (same format as the CodeQL parser). Null if the file or line is missing.
+     */
+    static String readSnippet(String repositoryPath, String relPath, int startLine, int endLine) {
+        if (repositoryPath == null || relPath == null || relPath.isBlank() || startLine <= 0) return null;
+        try {
+            java.nio.file.Path path = java.nio.file.Path.of(repositoryPath).resolve(relPath);
+            if (!java.nio.file.Files.isRegularFile(path)) return null;
+            String[] lines = new String(java.nio.file.Files.readAllBytes(path), StandardCharsets.UTF_8)
+                .split("\\R", -1);
+            int first = startLine - 1;
+            if (first >= lines.length) return null;
+            int last  = Math.min(lines.length - 1, Math.max(first, endLine - 1));
+            last = Math.min(last, first + MAX_FLAGGED_LINES - 1);   // cap very long text ranges
+
+            int from = Math.max(0, first - SNIPPET_CONTEXT_LINES);
+            int to   = Math.min(lines.length - 1, last + SNIPPET_CONTEXT_LINES);
+            StringBuilder sb = new StringBuilder();
+            for (int i = from; i <= to; i++) {
+                sb.append(i >= first && i <= last ? ">>> " : "    ").append(lines[i]).append('\n');
+            }
+            return sb.toString().stripTrailing();
+        } catch (Exception e) {
+            log.debug("Could not read snippet for {}:{}: {}", relPath, startLine, e.getMessage());
+            return null;
+        }
     }
 
     private static String mapSeverity(String sonarSeverity) {
