@@ -113,6 +113,8 @@ The view resumes from the last unreviewed finding automatically.
 A scanner badge (colour-coded by tool) is shown alongside the severity and category for each finding.
 A `#N of M` counter in the top-right matches the `#` column in the Findings page for cross-reference.
 
+If the current finding has LLM triage results, an **LLM Assessments** panel appears on the right showing each model's verdict, confidence, reasoning, and remediation for reference while you review.
+
 | Key | Action |
 |-----|--------|
 | `T` | True Positive |
@@ -176,12 +178,12 @@ Click **Ensemble** to combine verdicts from multiple LLM voters and find the bes
 |--------|-------------|
 | Always-FP baseline | Predicts every finding as FP — benchmark only |
 | Single voters | Each voter scored individually |
-| Majority vote | Ties break to REVIEW |
-| Weighted vote | Weight = ln((K-1) × balanced_accuracy / (1 − balanced_accuracy)); equal weights if all zero |
-| Bayes vote | Supervised Dawid-Skene with Laplace smoothing |
-| Stacking | Class-balanced multinomial logistic regression on one-hot votes |
+| Correlation-aware vote | Shrinkage LDA on one-hot votes; models voter correlation so near-identical models aren't double-counted |
+| Calibrated soft vote | Log-linear pool of token probabilities with per-model trust weights; only available when all findings have token probabilities |
 
 All trained methods use **stratified 5-fold cross-validation (seed 42)** — trained methods never see the finding they predict. Results are ranked by **MCC** (Matthews Correlation Coefficient), not accuracy, since on this data a naive always-FP classifier reaches ~93% accuracy.
+
+**Safe auto-close** uses conformal prediction — the cut-off is learned from out-of-sample calibration TPs at the selected risk level (5/10/20%, default 10%). Nothing is auto-closed if the sample is too small to guarantee the target coverage.
 
 **Export Report** — writes `report.html` (self-contained with inline SVG, light/dark), `predictions.csv` (out-of-fold verdict + FP score per finding), and `summary.json` into a timestamped folder and opens the HTML automatically.
 
@@ -207,17 +209,17 @@ Double-click the JSON preview panel to open an expanded view.
 ```
 
 ### Step 11 — Evaluate
-Click **Evaluate**, select a run, click **Load Results**.
+Click **Evaluate**, select a run (or "All runs"), and explore the results.
 
-**Confusion matrix** — rows = manual verdict, columns = LLM verdict.
+**Run picker** — sorted newest first, showing date and model count. Select a single run to enable Export and Delete.
 
-**Key metrics** — TP Recall, False Negative Rate, Overall Accuracy, TP Precision, FP Agreement, FP Rate, REVIEW Agreement.
+**Comparison table** — one row per `model @ prompt version`. Columns: TP Recall, TP Precision, FP Agreement, Accuracy, MCC. Ensemble rows are tagged and listed after single models. The best value in each column is highlighted green. A **shared findings** checkbox restricts all rows to the common finding set when different models triaged different subsets.
 
-**Version comparison** — when two or more prompt versions have results, a comparison table shows side-by-side metrics. When three or more versions exist, use the **Base** and **Compare to** pickers to select any pair and see the delta for TP Recall, FP Agreement, and TP Precision.
+**Detail panel** — click any row for a plain-language summary, confusion matrix, and verdict distribution bars.
 
-**Scanner breakdown** — use the scanner dropdown to see per-tool finding counts, LLM triaged counts per version, verdict distributions, and LLM agreement.
+**Scanner breakdown** — collapsed table showing per-tool finding counts, triaged counts, verdict distributions, and agreement rate for the selected model.
 
-**Export as HTML** — generates a full report including cover page, key metrics, per-version evaluation, scanner breakdown, and an **All Findings** table with one column per prompt version. Each version cell shows the LLM verdict, a match/mismatch indicator against the manual verdict, and confidence. Rows with any version mismatch are highlighted.
+**Export as HTML** — generates a full report including cover page, key metrics, per-version evaluation, scanner breakdown, and an **All Findings** table. Requires a single run to be selected.
 
 **Export as JSON / CSV** — machine-readable export of all evaluation metrics and results.
 
@@ -277,13 +279,21 @@ src/main/java/com/vulntriage/
 
 ---
 
+## Demo
+
+**`VulnTriage-Demo.mp4`** (repo root, 3:10, 1080p) — full walkthrough from repository scan through triage, manual review, and ensemble evaluation. Recorded from a sanitised project database with real Evaluate/Ensemble numbers visible.
+
+**`VulnTriage-Presentation.pptx`** (repo root, 25 slides) — project overview deck with screenshot slides of every major screen.
+
+---
+
 ## Running Tests
 
 ```bash
 mvn test
 ```
 
-276 tests covering all backend layers: evaluation metrics, CVSS scoring, ensemble methods and cross-validation, caching decorator, Command pattern/undo, parallel scan coordinator, pipeline integration, scanners, triage, filter rules, sampling, workflow, repository, and source path resolution. UI is tested manually by running the app.
+302 tests covering all backend layers: evaluation metrics, CVSS scoring, ensemble methods and cross-validation, logprobs extraction, caching decorator, Command pattern/undo, parallel scan coordinator, pipeline integration, scanners, triage, filter rules, sampling, workflow, repository, and source path resolution. UI is tested manually by running the app.
 
 ---
 
