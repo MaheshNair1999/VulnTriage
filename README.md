@@ -299,6 +299,6 @@ mvn test
 
 ## Authors
 
-**Mahesh Nair · Zeynep Zirek** — Cybersecurity BSc Thesis 2026
+**Mahesh Nair** — Cybersecurity BSc Thesis 2026
 
 Supervisors: Prof. Francesco La Rosa · Prof. Pierluigi Dell'Acqua

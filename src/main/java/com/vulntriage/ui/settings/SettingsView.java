@@ -211,7 +211,7 @@ public class SettingsView {
         String[][] rows = {
             {"Application",  "VulnTriage v1.0.0"},
             {"Purpose",      "AI-Assisted Vulnerability Triage and Prioritisation"},
-            {"Authors",      "Mahesh Nair  ·  Zeynep Zirek"},
+            {"Author",       "Mahesh Nair"},
             {"Supervisors",  "Prof. Francesco La Rosa  ·  Prof. Pierluigi Dell'Acqua"},
             {"Stack",        "Java 17  ·  JavaFX 21  ·  SQLite  ·  Ollama / Cloud LLM"},
             {"Database",     "vulntriage.db (SQLite, local)"},

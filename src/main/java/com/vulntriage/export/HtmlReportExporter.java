@@ -467,7 +467,7 @@ public class HtmlReportExporter {
         sb.append("<footer style=\"border-top:1px solid var(--border);padding-top:16px;")
           .append("display:flex;justify-content:space-between;font-size:11px;color:var(--muted)\">")
           .append("<span>VulnTriage &mdash; Evaluation Report &mdash; ").append(date).append("</span>")
-          .append("<span>Mahesh Nair &middot; Zeynep Zirek &mdash; github.com/MaheshNair1999/vulntriage</span>")
+          .append("<span>Mahesh Nair &mdash; github.com/MaheshNair1999/vulntriage</span>")
           .append("</footer>");
 
         sb.append("\n</div></body></html>");
