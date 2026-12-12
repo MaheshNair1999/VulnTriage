@@ -5,58 +5,65 @@ import com.vulntriage.domain.EvaluationRun;
 import com.vulntriage.domain.Finding;
 import com.vulntriage.domain.LlmResult;
 import com.vulntriage.domain.ManualReview;
-import com.vulntriage.domain.enums.ScannerType;
 import com.vulntriage.domain.enums.Verdict;
-import com.vulntriage.evaluation.ConfusionMatrix;
+import com.vulntriage.ensemble.ClassificationMetrics;
+import com.vulntriage.ensemble.EnsembleApplier;
 import com.vulntriage.evaluation.EvaluationReport;
 import com.vulntriage.evaluation.MetricsCalculator;
 import com.vulntriage.export.CsvExporter;
 import com.vulntriage.export.HtmlReportExporter;
 import com.vulntriage.export.JsonExporter;
+import javafx.beans.property.ReadOnlyObjectWrapper;
 import javafx.collections.FXCollections;
+import javafx.geometry.HPos;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.Node;
 import javafx.scene.control.*;
-import javafx.scene.control.ButtonBar;
 import javafx.scene.layout.*;
-import javafx.scene.paint.Color;
-import javafx.scene.shape.Rectangle;
 import javafx.stage.FileChooser;
 
 import java.io.File;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.function.ToDoubleFunction;
+import java.util.stream.Collectors;
+
 import static com.vulntriage.config.ThemeColors.*;
 
 /**
- * Evaluation screen — shows the full evaluation metrics for a triage run.
+ * Evaluation screen: how well did each model's verdicts match your manual ground truth?
  *
- * Displays:
- *   - Run selector (choose which evaluation run to inspect)
- *   - 3x3 confusion matrix
- *   - All 6 key metrics as stat cards
- *   - Export buttons (JSON, CSV)
+ * <p>Layout, top to bottom: one comparison table (a row per model + prompt version; ensembles
+ * are marked and listed after the single models), then a detail panel for the picked row
+ * (plain-language summary, confusion matrix, verdict mix), then a collapsed per-scanner table.
+ * Models are never blended: every number belongs to exactly one row.
  */
 public class EvaluationView {
 
+    private static final int    MIN_RELIABLE_N = 30;
+    private static final double ROW_HEIGHT     = 36;
 
-    private final AppContext       ctx        = AppContext.getInstance();
+    private final AppContext ctx = AppContext.getInstance();
     private final MetricsCalculator calculator = new MetricsCalculator();
 
-    private static final String ALL_MODELS = "All models in this run";
+    private ComboBox<RunItem> runSelector;
+    private Label             statusLabel;
+    private VBox              resultsArea;
+    private VBox              detailArea;
+    private CheckBox          sharedOnlyBox;
 
-    private ComboBox<RunItem>  runSelector;
-    private ComboBox<String>   runModelSelector;
-    private VBox               metricsArea;
-    private VBox               matrixArea;
-    private VBox               scannerArea;
-    private VBox               compareArea;
-    private VBox               versionArea;
-    private VBox               totalArea;
-    private Label              statusLabel;
-    private String             selectedScanner = "All Scanners";
-    private long               currentRunId    = -1;
+    private Row               selectedRow;
+    private List<Finding>     findings = List.of();
+
+    // ── Build ──────────────────────────────────────────────────────────────
 
     public Node build() {
         VBox root = new VBox(0);
@@ -64,8 +71,6 @@ public class EvaluationView {
         root.getChildren().addAll(buildHeader(), buildBody());
         return root;
     }
-
-    // ── Header ─────────────────────────────────────────────────────────────
 
     private HBox buildHeader() {
         HBox header = new HBox(12);
@@ -77,75 +82,58 @@ public class EvaluationView {
         VBox titleBlock = new VBox(2);
         Label title = new Label("Evaluation");
         title.setStyle("-fx-font-size: 18px; -fx-font-weight: bold; -fx-text-fill: " + TEXT + ";");
-        Label sub = new Label("Compare LLM verdicts against manual ground truth.");
+        Label sub = new Label("How well did each model's verdicts match your manual review?");
         sub.setStyle("-fx-font-size: 12px; -fx-text-fill: " + MUTED + ";");
         titleBlock.getChildren().addAll(title, sub);
 
         Region spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
 
-        // Run selector
+        Label runLbl = new Label("Run:");
+        runLbl.setStyle("-fx-font-size: 12px; -fx-font-weight: bold; -fx-text-fill: " + TEXT + ";");
         runSelector = new ComboBox<>();
-        runSelector.setPrefWidth(280);
+        runSelector.setPrefWidth(400);
         runSelector.setPromptText("Select an evaluation run…");
         runSelector.setStyle("-fx-font-size: 12px;");
         loadRuns();
+        runSelector.valueProperty().addListener((o, a, b) -> loadSelectedRun());
 
-        runModelSelector = new ComboBox<>();
-        runModelSelector.setPrefWidth(250);
-        runModelSelector.getItems().add(ALL_MODELS);
-        runModelSelector.getSelectionModel().selectFirst();
-        runModelSelector.setStyle("-fx-font-size: 12px;");
-        runModelSelector.setTooltip(new Tooltip("A run can hold results from several models. "
-            + "Pick one to see its numbers on their own."));
-        runSelector.valueProperty().addListener((o, a, b) -> refreshRunModels());
-        refreshRunModels();   // loadRuns() ran before this box existed
+        MenuButton export = new MenuButton("⬇  Export");
+        export.setStyle("-fx-background-color: " + SURFACE + "; -fx-text-fill: " + DIM + "; "
+            + "-fx-background-radius: 6; -fx-font-size: 12px; "
+            + "-fx-border-color: " + BORDER + "; -fx-border-radius: 6;");
+        MenuItem exJson = new MenuItem("JSON (metrics)");
+        MenuItem exCsv  = new MenuItem("CSV (per-finding results)");
+        MenuItem exHtml = new MenuItem("HTML report");
+        exJson.setOnAction(e -> exportJson());
+        exCsv.setOnAction(e -> exportCsv());
+        exHtml.setOnAction(e -> exportHtmlReport());
+        export.getItems().addAll(exHtml, exCsv, exJson);
 
-        Button loadBtn = primaryBtn("Load Results");
-        loadBtn.setOnAction(e -> loadSelectedRun());
-
-        Button exportJsonBtn   = secondaryBtn("⬇  Export JSON");
-        Button exportCsvBtn    = secondaryBtn("⬇  Export CSV");
-        Button exportReportBtn = secondaryBtn("⬇  Export Report");
-        exportJsonBtn  .setOnAction(e -> exportJson());
-        exportCsvBtn   .setOnAction(e -> exportCsv());
-        exportReportBtn.setOnAction(e -> exportHtmlReport());
-
-        Button deleteBtn = deleteBtn("⊗  Delete Run");
+        Button deleteBtn = new Button("⊗  Delete Run");
+        deleteBtn.setStyle("-fx-background-color: " + RED_LIGHT_BG + "; -fx-text-fill: " + RED + "; "
+            + "-fx-background-radius: 6; -fx-font-size: 12px; -fx-padding: 7 14; "
+            + "-fx-border-color: " + RED_BORDER + "; -fx-border-radius: 6;");
         deleteBtn.setOnAction(e -> deleteSelectedRun());
 
-        header.getChildren().addAll(
-            titleBlock, spacer,
-            runSelector, runModelSelector, loadBtn, exportJsonBtn, exportCsvBtn, exportReportBtn, deleteBtn
-        );
+        header.getChildren().addAll(titleBlock, spacer, runLbl, runSelector, export, deleteBtn);
         return header;
     }
 
-    // ── Body ───────────────────────────────────────────────────────────────
-
     private ScrollPane buildBody() {
-        VBox body = new VBox(24);
-        body.setPadding(new Insets(24, 32, 24, 32));
+        VBox body = new VBox(18);
+        body.setPadding(new Insets(22, 32, 28, 32));
         body.setStyle("-fx-background-color: " + BG + ";");
 
-        statusLabel = new Label("Select an evaluation run and click Load Results.");
+        statusLabel = new Label("Select an evaluation run.");
         statusLabel.setStyle("-fx-font-size: 13px; -fx-text-fill: " + MUTED + ";");
+        statusLabel.setWrapText(true);
 
-        metricsArea  = new VBox(16);
-        matrixArea   = new VBox(12);
-        scannerArea  = new VBox(12);
-        compareArea  = new VBox(12);
-        versionArea  = new VBox(16);
-        totalArea    = new VBox(16);
+        resultsArea = new VBox(10);
+        detailArea  = new VBox(14);
+        body.getChildren().addAll(statusLabel, resultsArea, detailArea);
 
-        body.getChildren().addAll(statusLabel, metricsArea, scannerArea, compareArea, versionArea, totalArea);
-
-        // Auto-render version comparison and evaluations whenever data is available
-        javafx.application.Platform.runLater(() -> {
-            renderVersionComparison();
-            renderVersionBreakdown();
-            renderTotalEvaluation();
-        });
+        javafx.application.Platform.runLater(this::loadSelectedRun);
 
         ScrollPane scroll = new ScrollPane(body);
         scroll.setFitToWidth(true);
@@ -155,34 +143,24 @@ public class EvaluationView {
         return scroll;
     }
 
-    // ── Load & compute ─────────────────────────────────────────────────────
+    // ── Runs ───────────────────────────────────────────────────────────────
 
     private void loadRuns() {
-        List<EvaluationRun> runs = ctx.evalRepo().findAll();
-        runSelector.setItems(FXCollections.observableArrayList(
-            runs.stream().map(RunItem::new).toList()
-        ));
-        if (!runSelector.getItems().isEmpty()) {
-            runSelector.getSelectionModel().selectFirst();
-        }
-        refreshRunModels();
-    }
+        List<EvaluationRun> runs = new ArrayList<>(ctx.evalRepo().findAll());
+        runs.sort(Comparator
+            .comparing((EvaluationRun r) -> r.getCreatedAt(), Comparator.nullsFirst(Comparator.naturalOrder()))
+            .thenComparingLong(EvaluationRun::getId).reversed());
 
-    /** Models that have results in the selected run; the box is only useful when there are several. */
-    private void refreshRunModels() {
-        if (runModelSelector == null) return;
-        RunItem sel = runSelector == null ? null : runSelector.getValue();
-        List<String> models = sel == null ? List.of()
-            : ctx.llmRepo().findByEvaluationRunId(sel.run.getId()).stream()
-                .map(EvaluationView::modelOf).distinct().sorted().toList();
-        List<String> items = new java.util.ArrayList<>();
-        items.add(ALL_MODELS);
-        items.addAll(models);
-        String current = runModelSelector.getValue();
-        runModelSelector.getItems().setAll(items);
-        runModelSelector.getSelectionModel().clearSelection();
-        runModelSelector.getSelectionModel().select(current != null && items.contains(current) ? items.indexOf(current) : 0);
-        runModelSelector.setDisable(models.size() < 2);
+        List<RunItem> items = new ArrayList<>();
+        items.add(RunItem.all());
+        for (EvaluationRun r : runs) {
+            long models = ctx.llmRepo().findByEvaluationRunId(r.getId()).stream()
+                .map(EvaluationView::voterKey).distinct().count();
+            items.add(new RunItem(r, models));
+        }
+        runSelector.setItems(FXCollections.observableArrayList(items));
+        // Default to the newest real run; "All runs" stays one click away at the top.
+        runSelector.getSelectionModel().select(items.size() > 1 ? 1 : 0);
     }
 
     private static String modelOf(LlmResult r) {
@@ -195,814 +173,473 @@ public class EvaluationView {
         return modelOf(r) + " @ " + v;
     }
 
-    /** Result filter for the model picked in the header (null = every model in the run). */
-    private java.util.function.Predicate<LlmResult> runModelFilter() {
-        String m = runModelSelector == null ? null : runModelSelector.getValue();
-        if (m == null || ALL_MODELS.equals(m)) return null;
-        return r -> m.equals(modelOf(r));
+    private static boolean isEnsemble(LlmResult r) {
+        return EnsembleApplier.PROMPT_VERSION.equals(r.getPromptVersion());
     }
 
-    private java.util.Set<Long> validFindingIds() {
-        return ctx.repositoryRepo().findAll().stream()
-            .flatMap(r -> ctx.findingRepo().findByRepositoryId(r.getId()).stream())
-            .map(Finding::getId)
-            .collect(java.util.stream.Collectors.toSet());
+    private Set<Long> validFindingIds() {
+        return findings.stream().map(Finding::getId).collect(Collectors.toSet());
+    }
+
+    // ── Compute ────────────────────────────────────────────────────────────
+
+    /** One table row: a model + prompt version and its scores against the manual verdicts. */
+    private record Row(String key, String display, boolean ensemble, String model,
+                       Map<Long, LlmResult> latest, ClassificationMetrics m) {
+        int n() { return m.n(); }
+        double recall()      { return m.recall(Verdict.TP); }
+        double precision()   { return m.predictedCount(Verdict.TP) == 0 ? Double.NaN : m.precision(Verdict.TP); }
+        double fpAgreement() { return m.recall(Verdict.FP); }
+        double accuracy()    { return m.n() == 0 ? Double.NaN : m.accuracy(); }
+        double mcc()         { return m.n() == 0 ? Double.NaN : m.mcc(); }
     }
 
     private void loadSelectedRun() {
-        RunItem selected = runSelector.getValue();
-        if (selected == null) {
-            statusLabel.setText("No run selected.");
-            return;
+        RunItem sel = runSelector == null ? null : runSelector.getValue();
+        if (sel == null) { statusLabel.setText("Select an evaluation run."); return; }
+
+        findings = ctx.repositoryRepo().findAll().stream()
+            .flatMap(r -> ctx.findingRepo().findByRepositoryId(r.getId()).stream())
+            .toList();
+        Set<Long> valid = validFindingIds();
+
+        List<LlmResult> scope = sel.isAll()
+            ? ctx.llmRepo().findAll()
+            : ctx.llmRepo().findByEvaluationRunId(sel.run.getId());
+
+        // Manual ground truth: latest review per finding, orphans dropped.
+        Map<Long, ManualReview> reviews = ctx.reviewRepo().findAll().stream()
+            .filter(mr -> valid.contains(mr.getFindingId()))
+            .collect(Collectors.toMap(ManualReview::getFindingId, r -> r, (a, b) -> b));
+
+        // Latest result per finding for each model + prompt version.
+        Map<String, Map<Long, LlmResult>> byVoter = new TreeMap<>();
+        Map<String, LlmResult> sample = new LinkedHashMap<>();
+        for (LlmResult lr : scope) {
+            if (!valid.contains(lr.getFindingId())) continue;
+            String key = voterKey(lr);
+            sample.putIfAbsent(key, lr);
+            byVoter.computeIfAbsent(key, k -> new LinkedHashMap<>())
+                   .merge(lr.getFindingId(), lr, (a, b) -> a.getId() > b.getId() ? a : b);
         }
 
-        EvaluationReport report = calculator.compute(
-            selected.run.getId(), ctx.llmRepo(), ctx.reviewRepo(), ctx.evalRepo(),
-            validFindingIds(), runModelFilter());
-
-        if (report.getTotalCompared() == 0) {
-            statusLabel.setText(
-                "No matched pairs found for this run.\n"
-                + "Make sure you have both manual reviews AND LLM results for the same findings.\n"
-                + "Complete manual review first, then run LLM triage.");
-            metricsArea.getChildren().clear();
-            scannerArea.getChildren().clear();
-            return;
+        // Optional fairness filter: only findings that every row covers.
+        Set<Long> shared = null;
+        if (sharedOnlyBox != null && sharedOnlyBox.isSelected() && byVoter.size() > 1) {
+            shared = null;
+            for (Map<Long, LlmResult> v : byVoter.values()) {
+                Set<Long> ids = v.keySet().stream().filter(reviews::containsKey).collect(Collectors.toSet());
+                if (shared == null) shared = new java.util.HashSet<>(ids); else shared.retainAll(ids);
+            }
         }
 
-        currentRunId = selected.run.getId();
-        String modelNote = runModelFilter() == null ? "" : "  ·  model: " + runModelSelector.getValue();
-        statusLabel.setText("Showing results for: " + selected.run.getName() + modelNote
-            + "  ·  " + report.getTotalCompared() + " finding pairs compared");
+        List<Row> rows = new ArrayList<>();
+        for (Map.Entry<String, Map<Long, LlmResult>> e : byVoter.entrySet()) {
+            List<Verdict> truth = new ArrayList<>(), pred = new ArrayList<>();
+            for (LlmResult lr : e.getValue().values()) {
+                ManualReview mr = reviews.get(lr.getFindingId());
+                if (mr == null) continue;
+                if (shared != null && !shared.contains(lr.getFindingId())) continue;
+                truth.add(mr.getVerdict());
+                pred.add(lr.getLlmVerdict());
+            }
+            LlmResult s = sample.get(e.getKey());
+            boolean ens = isEnsemble(s);
+            String display = e.getKey();
+            if (ens && display.endsWith(" @ " + EnsembleApplier.PROMPT_VERSION)) {
+                display = display.substring(0, display.length() - (" @ " + EnsembleApplier.PROMPT_VERSION).length());
+            }
+            rows.add(new Row(e.getKey(), display, ens, modelOf(s), e.getValue(),
+                ClassificationMetrics.of(truth, pred)));
+        }
+        // Single models first, then ensembles; best MCC first inside each group.
+        rows.sort(Comparator
+            .comparing((Row r) -> r.ensemble())
+            .thenComparing(Comparator.comparingDouble((Row r) -> Double.isNaN(r.mcc()) ? -2 : r.mcc()).reversed()));
 
-        renderMetrics(report);
-        renderScannerBreakdown();
-        renderVersionComparison();
-        renderVersionBreakdown();
-        renderTotalEvaluation();
+        Row keep = selectedRow == null ? null
+            : rows.stream().filter(r -> r.key().equals(selectedRow.key())).findFirst().orElse(null);
+
+        renderResults(sel, rows, reviews.size(), keep);
     }
 
-    // ── Metrics cards ──────────────────────────────────────────────────────
+    // ── Comparison table ───────────────────────────────────────────────────
 
-    private void renderMetrics(EvaluationReport report) {
-        metricsArea.getChildren().clear();
+    private void renderResults(RunItem sel, List<Row> rows, int reviewedTotal, Row keep) {
+        resultsArea.getChildren().clear();
+        detailArea.getChildren().clear();
+        selectedRow = null;
 
-        Label heading = new Label("Key Metrics");
+        int compared = rows.stream().mapToInt(Row::n).max().orElse(0);
+        if (rows.isEmpty() || compared == 0) {
+            statusLabel.setText(rows.isEmpty()
+                ? "This run has no LLM results yet. Run triage first."
+                : "No matched pairs found. Manually review some of the findings these models triaged "
+                  + "(Review screen), then come back.");
+            return;
+        }
+        statusLabel.setText((sel.isAll() ? "All runs" : sel.run.getName())
+            + "  ·  " + rows.size() + (rows.size() == 1 ? " model/prompt" : " models/prompts")
+            + "  ·  " + reviewedTotal + " manually reviewed findings in the database");
+
+        Label heading = new Label("Which model did best?");
         heading.setStyle("-fx-font-size: 15px; -fx-font-weight: bold; -fx-text-fill: " + TEXT + ";");
 
-        // Row 1: the security-critical metrics
-        HBox row1 = new HBox(16);
-        row1.getChildren().addAll(
-            metricCard("TP Recall",
-                pct(report.getTpRecall()),
-                GREEN,
-                "LLM caught " + pct(report.getTpRecall()) + " of real vulnerabilities",
-                report.getTpRecall() >= 0.7),
+        TableView<Row> table = new TableView<>(FXCollections.observableArrayList(rows));
+        table.setFixedCellSize(ROW_HEIGHT);
+        table.setPrefHeight(rows.size() * ROW_HEIGHT + 32);
+        table.setMinHeight(rows.size() * ROW_HEIGHT + 32);
+        table.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_FLEX_LAST_COLUMN);
+        table.setPlaceholder(new Label("No results"));
+        table.setStyle("-fx-font-size: 12px;");
 
-            metricCard("False Negative Rate",
-                pct(report.getFalseNegativeRate()),
-                report.getFalseNegativeRate() == 0 ? GREEN : RED,
-                "Real bugs dismissed as safe by LLM",
-                report.getFalseNegativeRate() == 0.0),
+        TableColumn<Row, Row> nameCol = new TableColumn<>("Model @ prompt version");
+        nameCol.setMinWidth(300);
+        nameCol.setPrefWidth(440);
+        nameCol.setSortable(false);
+        nameCol.setCellValueFactory(c -> new ReadOnlyObjectWrapper<>(c.getValue()));
+        nameCol.setCellFactory(c -> new TableCell<>() {
+            @Override protected void updateItem(Row r, boolean empty) {
+                super.updateItem(r, empty);
+                if (empty || r == null) { setGraphic(null); setText(null); return; }
+                Label name = new Label(r.display());
+                name.setStyle("-fx-text-fill: " + TEXT + "; -fx-font-weight: bold;");
+                name.setTooltip(new Tooltip(r.key()));
+                HBox box = new HBox(8);
+                box.setAlignment(Pos.CENTER_LEFT);
+                if (r.ensemble()) {
+                    Label tag = new Label("ENSEMBLE");
+                    tag.setStyle("-fx-background-color: " + BLUE_BG + "; -fx-text-fill: " + BLUE + "; "
+                        + "-fx-font-size: 9px; -fx-font-weight: bold; -fx-padding: 2 6; -fx-background-radius: 4;");
+                    box.getChildren().add(tag);
+                }
+                box.getChildren().add(name);
+                setGraphic(box);
+                setText(null);
+            }
+        });
 
-            metricCard("Overall Accuracy",
-                pct(report.getAccuracy()),
-                BLUE,
-                "Agreement with manual verdicts across all classes",
-                true)
-        );
-        row1.getChildren().forEach(n -> HBox.setHgrow(n, Priority.ALWAYS));
+        table.getColumns().add(nameCol);
+        table.getColumns().add(numCol("Compared", 90, r -> r.n(), false, false, rows,
+            "How many manually reviewed findings this row was scored on"));
+        table.getColumns().add(numCol("TP recall", 90, Row::recall, true, true, rows,
+            "Real vulnerabilities the model caught, out of all real vulnerabilities (higher = fewer missed bugs)"));
+        table.getColumns().add(numCol("TP precision", 100, Row::precision, true, true, rows,
+            "Of the findings the model called real, how many really were"));
+        table.getColumns().add(numCol("FP agreement", 105, Row::fpAgreement, true, true, rows,
+            "False positives the model correctly dismissed"));
+        table.getColumns().add(numCol("Accuracy", 90, Row::accuracy, true, true, rows,
+            "Share of verdicts that matched yours (misleading on its own: 'always FP' scores high)"));
+        table.getColumns().add(numCol("MCC", 80, Row::mcc, false, true, rows,
+            "Overall score from -1 to 1; 0 = no better than chance. The fairest single number for comparing rows"));
 
-        // Row 2: precision and agreement metrics
-        HBox row2 = new HBox(16);
-        row2.getChildren().addAll(
-            metricCard("TP Precision",
-                pct(report.getTpPrecision()),
-                AMBER,
-                "Of LLM's TP predictions, how many were correct",
-                true),
+        table.getSelectionModel().selectedItemProperty().addListener((o, a, b) -> renderDetail(b));
 
-            metricCard("FP Agreement",
-                pct(report.getFpAgreement()),
-                AMBER,
-                "LLM correctly identified false positives",
-                true),
+        sharedOnlyBox = sharedOnlyBox == null ? new CheckBox() : sharedOnlyBox;
+        sharedOnlyBox.setText("Score all rows on the same findings only");
+        sharedOnlyBox.setStyle("-fx-font-size: 12px; -fx-text-fill: " + TEXT + ";");
+        sharedOnlyBox.setTooltip(new Tooltip("Rows tested on different findings are not directly comparable. "
+            + "Tick this to keep only the findings every row covers."));
+        sharedOnlyBox.setOnAction(e -> loadSelectedRun());
 
-            metricCard("FP Rate",
-                pct(report.getFalsePositiveRate()),
-                report.getFalsePositiveRate() == 0 ? GREEN : RED,
-                "Noise wrongly escalated as real bugs — lower is better",
-                report.getFalsePositiveRate() == 0.0),
+        Label legend = new Label("Green = best in column.  Click a row for its details.  "
+            + "MCC is the fairest overall score (0 = no better than chance); accuracy alone is misleading "
+            + "because \"always FP\" already scores high.");
+        legend.setWrapText(true);
+        legend.setStyle("-fx-font-size: 11px; -fx-text-fill: " + MUTED + "; -fx-font-style: italic;");
 
-            metricCard("REVIEW Agreement",
-                pct(report.getReviewAgreement()),
-                MUTED,
-                "LLM used REVIEW verdict on uncertain findings",
-                true)
-        );
-        row2.getChildren().forEach(n -> HBox.setHgrow(n, Priority.ALWAYS));
+        resultsArea.getChildren().addAll(heading, table);
 
-        // Interpretation note
-        Label note = new Label(
-            "Note: LLM confidence scores are self-reported by the model and are not calibrated "
-            + "probabilities. TP Recall and False Negative Rate are the most security-relevant "
-            + "metrics — low FNR means the LLM rarely dismisses real vulnerabilities.");
-        note.setStyle("-fx-font-size: 11px; -fx-text-fill: " + MUTED
-            + "; -fx-font-style: italic;");
-        note.setWrapText(true);
+        boolean differing = rows.stream().map(Row::n).distinct().count() > 1;
+        if (differing) {
+            Label warn = new Label("Rows were scored on different numbers of findings, so they are not directly "
+                + "comparable.");
+            warn.setWrapText(true);
+            warn.setStyle("-fx-font-size: 12px; -fx-text-fill: " + AMBER + "; -fx-font-weight: bold;");
+            resultsArea.getChildren().add(warn);
+        }
+        if (rows.size() > 1) resultsArea.getChildren().add(sharedOnlyBox);
+        if (rows.stream().anyMatch(r -> r.n() > 0 && r.n() < MIN_RELIABLE_N)) {
+            Label small = new Label("Small sample: some rows have fewer than " + MIN_RELIABLE_N
+                + " compared findings, so differences between rows may just be noise.");
+            small.setWrapText(true);
+            small.setStyle("-fx-font-size: 12px; -fx-text-fill: " + MUTED + ";");
+            resultsArea.getChildren().add(small);
+        }
+        resultsArea.getChildren().add(legend);
 
-        metricsArea.getChildren().addAll(heading, row1, row2, note);
+        Row pick = keep != null ? keep : rows.get(0);
+        table.getSelectionModel().select(pick);
     }
 
-    private VBox metricCard(String label, String value,
-                            String color, String description, boolean good) {
-        VBox card = new VBox(6);
-        card.setPadding(new Insets(18, 20, 18, 20));
-        card.setStyle("-fx-background-color: " + CARD + "; -fx-background-radius: 10; "
-            + "-fx-effect: dropshadow(gaussian, rgba(0,0,0,0.05), 8, 0, 0, 2);");
+    private TableColumn<Row, Row> numCol(String title, double width, ToDoubleFunction<Row> f,
+                                         boolean percent, boolean highlightBest, List<Row> rows, String tip) {
+        double best = rows.stream().mapToDouble(f).filter(d -> !Double.isNaN(d)).max().orElse(Double.NaN);
+        boolean multiple = rows.size() > 1;
 
-        Rectangle bar = new Rectangle(32, 4);
-        bar.setFill(Color.web(color));
-        bar.setArcWidth(4); bar.setArcHeight(4);
-
-        Label valLabel = new Label(value);
-        valLabel.setStyle("-fx-font-size: 30px; -fx-font-weight: bold; "
-            + "-fx-text-fill: " + color + "; -fx-font-family: 'Courier New';");
-
-        Label nameLabel = new Label(label);
-        nameLabel.setStyle("-fx-font-size: 11px; -fx-font-weight: bold; "
-            + "-fx-text-fill: " + MUTED + ";");
-
-        Label descLabel = new Label(description);
-        descLabel.setStyle("-fx-font-size: 10px; -fx-text-fill: #9CA3AF;");
-        descLabel.setWrapText(true);
-
-        card.getChildren().addAll(bar, valLabel, nameLabel, descLabel);
-        return card;
+        TableColumn<Row, Row> col = new TableColumn<>();
+        Label head = new Label(title);
+        head.setTooltip(new Tooltip(tip));
+        head.setStyle("-fx-font-size: 11px; -fx-font-weight: bold;");
+        col.setGraphic(head);
+        col.setPrefWidth(width);
+        col.setMinWidth(width);
+        col.setSortable(false);
+        col.setCellValueFactory(c -> new ReadOnlyObjectWrapper<>(c.getValue()));
+        col.setCellFactory(c -> new TableCell<>() {
+            @Override protected void updateItem(Row r, boolean empty) {
+                super.updateItem(r, empty);
+                if (empty || r == null) { setText(null); setStyle(""); return; }
+                double v = f.applyAsDouble(r);
+                if (Double.isNaN(v)) {
+                    setText("—");
+                    setStyle("-fx-alignment: CENTER; -fx-text-fill: " + MUTED + ";");
+                    return;
+                }
+                setText(percent ? String.format("%.1f%%", v * 100)
+                    : title.equals("MCC") ? String.format("%.3f", v) : String.valueOf((int) v));
+                boolean isBest = highlightBest && multiple && v == best && best > 0;
+                setStyle("-fx-alignment: CENTER; -fx-font-family: 'Courier New'; -fx-font-weight: bold; "
+                    + "-fx-text-fill: " + (isBest ? GREEN : TEXT) + ";");
+            }
+        });
+        return col;
     }
 
-    // ── Confusion matrix ───────────────────────────────────────────────────
+    // ── Detail panel ───────────────────────────────────────────────────────
 
-    private void renderMatrix(ConfusionMatrix matrix) {
-        matrixArea.getChildren().clear();
+    private void renderDetail(Row row) {
+        detailArea.getChildren().clear();
+        selectedRow = row;
+        if (row == null) return;
+        ClassificationMetrics m = row.m();
 
-        Label heading = new Label("Confusion Matrix");
-        heading.setStyle("-fx-font-size: 15px; -fx-font-weight: bold; -fx-text-fill: " + TEXT + ";");
-        Label sub = new Label("Rows = manual verdict  ·  Columns = LLM verdict");
-        sub.setStyle("-fx-font-size: 11px; -fx-text-fill: " + MUTED + ";");
+        Label title = new Label(row.display() + "  ·  " + row.n() + " findings compared");
+        title.setStyle("-fx-font-size: 15px; -fx-font-weight: bold; -fx-text-fill: " + TEXT + ";");
+        title.setWrapText(true);
 
+        // Plain-language summary
+        int realTotal = m.trueCount(Verdict.TP);
+        int caught    = m.count(Verdict.TP, Verdict.TP);
+        int missed    = m.count(Verdict.TP, Verdict.FP);
+        int toReview  = m.count(Verdict.TP, Verdict.REVIEW);
+        int fpTotal   = m.trueCount(Verdict.FP);
+        int dismissed = m.count(Verdict.FP, Verdict.FP);
+        int falseAlarm = m.count(Verdict.FP, Verdict.TP);
+
+        VBox summary = new VBox(8);
+        summary.setPadding(new Insets(16, 20, 16, 20));
+        summary.setStyle(cardStyle());
+        summary.setMinWidth(330);
+        summary.setPrefWidth(380);
+        Label sumTitle = new Label("In plain words");
+        sumTitle.setStyle("-fx-font-size: 11px; -fx-font-weight: bold; -fx-text-fill: " + MUTED + ";");
+        summary.getChildren().addAll(sumTitle,
+            fact(GREEN, caught + " of " + realTotal, "real vulnerabilities caught"),
+            fact(missed == 0 ? GREEN : RED, String.valueOf(missed), "real vulnerabilities dismissed as false positives"
+                + (toReview > 0 ? " (+" + toReview + " sent to REVIEW)" : "")),
+            fact(GREEN, dismissed + " of " + fpTotal, "false positives correctly dismissed"),
+            fact(falseAlarm == 0 ? GREEN : AMBER, String.valueOf(falseAlarm),
+                "false positives wrongly escalated as real bugs"),
+            fact(MUTED, String.valueOf(m.predictedCount(Verdict.REVIEW)), "findings sent to REVIEW"));
+
+        // Confusion matrix
         VBox matrixCard = new VBox(8);
-        matrixCard.getChildren().add(buildMatrixGrid(matrix));
-        matrixCard.setMaxWidth(600);
+        matrixCard.setPadding(new Insets(16, 20, 16, 20));
+        matrixCard.setStyle(cardStyle());
+        Label mTitle = new Label("Confusion matrix  ·  rows = your verdict, columns = the model's verdict");
+        mTitle.setStyle("-fx-font-size: 11px; -fx-font-weight: bold; -fx-text-fill: " + MUTED + ";");
+        matrixCard.getChildren().addAll(mTitle, matrixGrid(m));
 
-        matrixArea.getChildren().addAll(heading, sub, matrixCard);
+        HBox top = new HBox(16, summary, matrixCard);
+        top.setAlignment(Pos.TOP_LEFT);
+        HBox.setHgrow(matrixCard, Priority.ALWAYS);
+
+        // Verdict mix
+        HBox mix = new HBox(16,
+            verdictDistCard("Your manual verdicts", m.trueCount(Verdict.TP), m.trueCount(Verdict.FP),
+                m.trueCount(Verdict.REVIEW), m.n()),
+            verdictDistCard("This model's verdicts", m.predictedCount(Verdict.TP), m.predictedCount(Verdict.FP),
+                m.predictedCount(Verdict.REVIEW), m.n()));
+        mix.getChildren().forEach(n -> HBox.setHgrow(n, Priority.ALWAYS));
+
+        detailArea.getChildren().addAll(title, top, mix, scannerPane(row));
     }
 
-    private GridPane buildMatrixGrid(ConfusionMatrix matrix) {
-        GridPane grid = new GridPane();
-        grid.setHgap(3); grid.setVgap(3);
-        grid.setStyle("-fx-background-color: " + CARD + "; -fx-background-radius: 10; "
-            + "-fx-padding: 20; "
-            + "-fx-effect: dropshadow(gaussian, rgba(0,0,0,0.05), 8, 0, 0, 2);");
+    private HBox fact(String color, String big, String text) {
+        Label b = new Label(big);
+        b.setMinWidth(78);
+        b.setStyle("-fx-font-size: 15px; -fx-font-weight: bold; -fx-font-family: 'Courier New'; "
+            + "-fx-text-fill: " + color + ";");
+        Label t = new Label(text);
+        t.setWrapText(true);
+        t.setStyle("-fx-font-size: 12px; -fx-text-fill: " + TEXT + ";");
+        HBox h = new HBox(8, b, t);
+        h.setAlignment(Pos.CENTER_LEFT);
+        return h;
+    }
 
-        String[] labels = {"TP", "FP", "REVIEW"};
+    private GridPane matrixGrid(ClassificationMetrics m) {
+        GridPane grid = new GridPane();
+        grid.setHgap(4); grid.setVgap(4);
+        ColumnConstraints first = new ColumnConstraints(150);
+        grid.getColumnConstraints().add(first);
+
+        Verdict[] vs = {Verdict.TP, Verdict.FP, Verdict.REVIEW};
+        String[] names = {"TP", "FP", "REVIEW"};
         String[] colors = {GREEN, RED, AMBER};
 
-        grid.add(headerCell(""),            0, 0);
-        grid.add(headerCell("LLM: TP"),     1, 0);
-        grid.add(headerCell("LLM: FP"),     2, 0);
-        grid.add(headerCell("LLM: REVIEW"), 3, 0);
-        grid.add(headerCell("Row Total"),   4, 0);
-
-        Verdict[] verdicts = {Verdict.TP, Verdict.FP, Verdict.REVIEW};
-        for (int i = 0; i < verdicts.length; i++) {
-            grid.add(headerCell("Manual: " + labels[i]), 0, i + 1);
-            for (int j = 0; j < verdicts.length; j++) {
-                grid.add(matrixCell(matrix.get(verdicts[i], verdicts[j]), i == j, colors[i]), j + 1, i + 1);
+        grid.add(gridHead(""), 0, 0);
+        for (int j = 0; j < 3; j++) grid.add(gridHead("Model: " + names[j]), j + 1, 0);
+        grid.add(gridHead("Total"), 4, 0);
+        for (int i = 0; i < 3; i++) {
+            Label rowHead = gridHead("You: " + names[i]);
+            rowHead.setAlignment(Pos.CENTER_LEFT);
+            grid.add(rowHead, 0, i + 1);
+            for (int j = 0; j < 3; j++) {
+                boolean diag = i == j;
+                Label cell = new Label(String.valueOf(m.count(vs[i], vs[j])));
+                cell.setPrefSize(96, 44);
+                cell.setAlignment(Pos.CENTER);
+                cell.setStyle("-fx-font-size: 18px; -fx-font-weight: bold; -fx-font-family: 'Courier New'; "
+                    + "-fx-background-radius: 6; "
+                    + "-fx-background-color: " + (diag ? lighten(colors[i]) : SURFACE) + "; "
+                    + "-fx-text-fill: " + (diag ? colors[i] : TEXT) + ";");
+                grid.add(cell, j + 1, i + 1);
             }
-            grid.add(totalCell(matrix.totalManual(verdicts[i])), 4, i + 1);
+            grid.add(gridTotal(m.trueCount(vs[i])), 4, i + 1);
         }
-
-        grid.add(headerCell("Col Total"),                    0, 4);
-        grid.add(totalCell(matrix.totalLlm(Verdict.TP)),     1, 4);
-        grid.add(totalCell(matrix.totalLlm(Verdict.FP)),     2, 4);
-        grid.add(totalCell(matrix.totalLlm(Verdict.REVIEW)), 3, 4);
-        grid.add(totalCell(matrix.total()),                  4, 4);
-
+        grid.add(gridHead("Total"), 0, 4);
+        for (int j = 0; j < 3; j++) grid.add(gridTotal(m.predictedCount(vs[j])), j + 1, 4);
+        grid.add(gridTotal(m.n()), 4, 4);
         return grid;
     }
 
-    private Label headerCell(String text) {
+    private Label gridHead(String text) {
         Label l = new Label(text);
-        l.setPrefWidth(120); l.setPrefHeight(36);
+        l.setPrefSize(96, 28);
         l.setAlignment(Pos.CENTER);
-        l.setStyle("-fx-font-size: 11px; -fx-font-weight: bold; "
-            + "-fx-text-fill: " + MUTED + "; -fx-padding: 6 10;");
+        l.setStyle("-fx-font-size: 11px; -fx-font-weight: bold; -fx-text-fill: " + MUTED + ";");
         return l;
     }
 
-    private VBox matrixCell(int value, boolean diagonal, String accentColor) {
-        VBox cell = new VBox();
-        cell.setAlignment(Pos.CENTER);
-        cell.setPrefWidth(120); cell.setPrefHeight(56);
-        cell.setStyle("-fx-background-color: "
-            + (diagonal ? lighten(accentColor) : "" + SURFACE + "") + "; "
-            + "-fx-background-radius: 6;");
-
-        Label val = new Label(String.valueOf(value));
-        val.setStyle("-fx-font-size: 22px; -fx-font-weight: bold; "
-            + "-fx-font-family: 'Courier New'; "
-            + "-fx-text-fill: " + (diagonal ? accentColor : TEXT) + ";");
-        cell.getChildren().add(val);
-        return cell;
-    }
-
-    private Label totalCell(int value) {
-        Label l = new Label(String.valueOf(value));
-        l.setPrefWidth(120); l.setPrefHeight(36);
+    private Label gridTotal(int v) {
+        Label l = new Label(String.valueOf(v));
+        l.setPrefSize(96, 28);
         l.setAlignment(Pos.CENTER);
-        l.setStyle("-fx-font-size: 13px; -fx-font-weight: bold; "
-            + "-fx-text-fill: " + TEXT + "; -fx-padding: 6 10;");
-        return l;
-    }
-
-    // ── Prompt version comparison ──────────────────────────────────────────
-
-    private record VersionMetrics(int tpTp, int tpTotal, int fpFp, int fpTotal, int predTp, int total) {
-        double tpRecall()    { return tpTotal > 0 ? (double) tpTp / tpTotal : 0; }
-        double fpAgreement() { return fpTotal > 0 ? (double) fpFp / fpTotal : 0; }
-        double tpPrecision() { return predTp  > 0 ? (double) tpTp / predTp  : 0; }
-    }
-
-    private VersionMetrics computeVersionMetrics(List<LlmResult> results,
-                                                  java.util.Map<Long, ManualReview> reviewMap) {
-        // Deduplicate: if multiple results per finding, keep latest (highest id)
-        java.util.Map<Long, LlmResult> deduped = new java.util.LinkedHashMap<>();
-        for (LlmResult lr : results) deduped.merge(lr.getFindingId(), lr,
-            (a, b) -> a.getId() > b.getId() ? a : b);
-
-        int tpTp = 0, tpTotal = 0, fpFp = 0, fpTotal = 0, predTp = 0;
-        for (LlmResult lr : deduped.values()) {
-            ManualReview mr = reviewMap.get(lr.getFindingId());
-            if (mr == null) continue;
-            Verdict human = mr.getVerdict();
-            Verdict llm   = lr.getLlmVerdict();
-            if (human == Verdict.TP) { tpTotal++; if (llm == Verdict.TP) tpTp++; }
-            if (human == Verdict.FP) { fpTotal++; if (llm == Verdict.FP) fpFp++; }
-            if (llm == Verdict.TP) predTp++;
-        }
-        return new VersionMetrics(tpTp, tpTotal, fpFp, fpTotal, predTp, deduped.size());
-    }
-
-    private ConfusionMatrix computeVersionMatrix(List<LlmResult> results,
-                                                  java.util.Map<Long, ManualReview> reviewMap) {
-        java.util.Map<Long, LlmResult> deduped = new java.util.LinkedHashMap<>();
-        for (LlmResult lr : results) deduped.merge(lr.getFindingId(), lr,
-            (a, b) -> a.getId() > b.getId() ? a : b);
-
-        ConfusionMatrix matrix = new ConfusionMatrix();
-        for (LlmResult lr : deduped.values()) {
-            ManualReview mr = reviewMap.get(lr.getFindingId());
-            if (mr == null) continue;
-            matrix.increment(mr.getVerdict(), lr.getLlmVerdict());
-        }
-        return matrix;
-    }
-
-    private void renderVersionComparison() {
-        compareArea.getChildren().clear();
-
-        // Every model + prompt version that has results
-        List<String> allVersions = ctx.llmRepo().findAll().stream()
-            .map(EvaluationView::voterKey)
-            .distinct().sorted()
-            .collect(java.util.stream.Collectors.toList());
-
-        if (allVersions.size() < 2) return;
-
-        java.util.Map<Long, ManualReview> reviewMap = ctx.reviewRepo().findAll().stream()
-            .collect(java.util.stream.Collectors.toMap(
-                ManualReview::getFindingId, r -> r, (a, b) -> b));
-
-        Label heading = new Label("Model / Prompt Version Comparison");
-        heading.setStyle("-fx-font-size: 15px; -fx-font-weight: bold; -fx-text-fill: " + TEXT + ";");
-
-        VBox tableContainer = new VBox(8);
-
-        // Always show pickers regardless of version count
-        Label baseLabel = new Label("Base:");
-        baseLabel.setStyle("-fx-font-size: 12px; -fx-font-weight: bold; -fx-text-fill: " + TEXT + ";");
-        Label vsLabel = new Label("Compare to:");
-        vsLabel.setStyle("-fx-font-size: 12px; -fx-font-weight: bold; -fx-text-fill: " + TEXT + ";");
-
-        ComboBox<String> baseBox = new ComboBox<>(
-            javafx.collections.FXCollections.observableArrayList(allVersions));
-        baseBox.setValue(allVersions.get(0));
-        baseBox.setStyle("-fx-font-size: 12px;");
-        baseBox.setPrefWidth(300);
-
-        ComboBox<String> vsBox = new ComboBox<>(
-            javafx.collections.FXCollections.observableArrayList(allVersions));
-        vsBox.setValue(allVersions.get(allVersions.size() - 1));
-        vsBox.setStyle("-fx-font-size: 12px;");
-        vsBox.setPrefWidth(300);
-
-        HBox pickerRow = new HBox(10, baseLabel, baseBox, vsLabel, vsBox);
-        pickerRow.setMaxWidth(Double.MAX_VALUE);
-        pickerRow.setAlignment(Pos.CENTER_LEFT);
-        pickerRow.setPadding(new Insets(0, 0, 4, 0));
-
-        Runnable rebuild = () -> {
-            String base = baseBox.getValue();
-            String vs   = vsBox.getValue();
-            tableContainer.getChildren().clear();
-            if (base == null || vs == null || base.equals(vs)) {
-                Label err = new Label("Select two different models / versions to compare.");
-                err.setStyle("-fx-font-size: 11px; -fx-text-fill: " + MUTED + ";");
-                tableContainer.getChildren().add(err);
-                return;
-            }
-            buildComparisonTable(tableContainer, base, vs, reviewMap);
-        };
-
-        baseBox.setOnAction(e -> rebuild.run());
-        vsBox.setOnAction(e -> rebuild.run());
-        rebuild.run();
-
-        compareArea.getChildren().addAll(heading, pickerRow, tableContainer);
-    }
-
-    private void buildComparisonTable(VBox container, String baseVer, String vsVer,
-            java.util.Map<Long, ManualReview> reviewMap) {
-
-        // baseVer / vsVer are "model @ prompt version" keys
-        List<LlmResult> everything = ctx.llmRepo().findAll();
-        List<LlmResult> baseResults = everything.stream().filter(r -> baseVer.equals(voterKey(r))).toList();
-        List<LlmResult> vsResults   = everything.stream().filter(r -> vsVer.equals(voterKey(r))).toList();
-
-        if (baseResults.isEmpty() || vsResults.isEmpty()) {
-            Label msg = new Label("No results for one of the selected models / versions.");
-            msg.setStyle("-fx-font-size: 11px; -fx-text-fill: " + MUTED + ";");
-            container.getChildren().add(msg);
-            return;
-        }
-
-        // Intersect finding IDs for a fair comparison
-        java.util.Set<Long> sharedIds = vsResults.stream()
-            .map(LlmResult::getFindingId).collect(java.util.stream.Collectors.toSet());
-        List<LlmResult> baseFiltered = baseResults.stream()
-            .filter(r -> sharedIds.contains(r.getFindingId())).toList();
-
-        VersionMetrics mBase = computeVersionMetrics(baseFiltered, reviewMap);
-        VersionMetrics mVs   = computeVersionMetrics(vsResults,    reviewMap);
-
-        GridPane grid = new GridPane();
-        grid.setHgap(2); grid.setVgap(2);
-        grid.setStyle("-fx-background-color: " + CARD + "; -fx-background-radius: 10; "
-            + "-fx-padding: 20; "
-            + "-fx-effect: dropshadow(gaussian, rgba(0,0,0,0.05), 8, 0, 0, 2);");
-
-        grid.add(compHeader("Metric"),                                     0, 0);
-        grid.add(colSep(compHeader(baseVer)),                              1, 0);
-        grid.add(colSep(compHeader(vsVer)),                                2, 0);
-        grid.add(colSep(compHeader("Δ (" + vsVer + " − " + baseVer + ")")), 3, 0);
-
-        record Row(String label, double base, double vs, boolean higherIsBetter) {}
-        List<Row> rows = List.of(
-            new Row("TP Recall",    mBase.tpRecall(),    mVs.tpRecall(),    true),
-            new Row("FP Agreement", mBase.fpAgreement(), mVs.fpAgreement(), true),
-            new Row("TP Precision", mBase.tpPrecision(), mVs.tpPrecision(), true)
-        );
-
-        for (int i = 0; i < rows.size(); i++) {
-            Row r = rows.get(i);
-            double delta = r.vs() - r.base();
-            String sign  = delta >= 0 ? "+" : "";
-            String deltaColor = (delta >= 0) == r.higherIsBetter() ? GREEN : RED;
-
-            grid.add(compLabel(r.label()),                               0, i + 1);
-            grid.add(colSep(compValue(pct(r.base()), BLUE)),             1, i + 1);
-            grid.add(colSep(compValue(pct(r.vs()),   PURPLE)),           2, i + 1);
-            grid.add(colSep(compValue(sign + pct(delta), deltaColor)),   3, i + 1);
-        }
-
-        grid.add(compLabel("Findings Processed"),                        0, rows.size() + 1);
-        grid.add(colSep(compValue(String.valueOf(mBase.total()), BLUE)), 1, rows.size() + 1);
-        grid.add(colSep(compValue(String.valueOf(mVs.total()), PURPLE)), 2, rows.size() + 1);
-        grid.add(colSep(compLabel("—")),                                 3, rows.size() + 1);
-
-        VBox card = new VBox(8);
-        card.getChildren().add(grid);
-        card.setMaxWidth(700);
-
-        container.getChildren().add(card);
-    }
-
-    private Label compHeader(String text) {
-        Label l = new Label(text);
-        l.setPrefWidth(150); l.setPrefHeight(32);
-        l.setAlignment(Pos.CENTER);
-        l.setStyle("-fx-font-size: 11px; -fx-font-weight: bold; "
-            + "-fx-text-fill: " + MUTED + "; -fx-padding: 4 10; "
-            + "-fx-background-color: " + SURFACE + "; -fx-background-radius: 4;");
-        return l;
-    }
-
-    private Label compLabel(String text) {
-        Label l = new Label(text);
-        l.setPrefWidth(150); l.setPrefHeight(40);
-        l.setAlignment(Pos.CENTER_LEFT);
-        l.setStyle("-fx-font-size: 12px; -fx-text-fill: " + TEXT + "; -fx-padding: 4 10;");
-        return l;
-    }
-
-    private Label compValue(String text, String color) {
-        Label l = new Label(text);
-        l.setPrefWidth(150); l.setPrefHeight(40);
-        l.setAlignment(Pos.CENTER);
-        l.setStyle("-fx-font-size: 14px; -fx-font-weight: bold; "
-            + "-fx-font-family: 'Courier New'; "
-            + "-fx-text-fill: " + color + "; -fx-padding: 4 10;");
-        return l;
-    }
-
-    private Label colSep(Label l) {
-        l.setStyle(l.getStyle()
-            + " -fx-border-color: transparent transparent transparent " + BORDER + ";"
-            + " -fx-border-width: 0 0 0 1;");
-        return l;
-    }
-
-    // ── Version-based evaluation ───────────────────────────────────────────
-
-    private void renderVersionBreakdown() {
-        versionArea.getChildren().clear();
-
-        List<LlmResult> allLlm = ctx.llmRepo().findAll();
-        if (allLlm.isEmpty()) return;
-
-        java.util.Map<Long, ManualReview> reviewMap = ctx.reviewRepo().findAll().stream()
-            .collect(java.util.stream.Collectors.toMap(
-                ManualReview::getFindingId, r -> r, (a, b) -> b));
-
-        // Group by model + prompt version: results of different models are never mixed
-        java.util.Map<String, List<LlmResult>> byVersion = new java.util.TreeMap<>();
-        for (LlmResult lr : allLlm) {
-            byVersion.computeIfAbsent(voterKey(lr), k -> new java.util.ArrayList<>()).add(lr);
-        }
-
-        Label heading = new Label("Evaluation by Model & Prompt Version");
-        heading.setStyle("-fx-font-size: 15px; -fx-font-weight: bold; -fx-text-fill: " + TEXT + ";");
-        Label sub = new Label(
-            "Metrics for each model and prompt version separately, over all findings it triaged "
-            + "that you have manually reviewed");
-        sub.setStyle("-fx-font-size: 11px; -fx-text-fill: " + MUTED + "; -fx-font-style: italic;");
-        sub.setWrapText(true);
-
-        versionArea.getChildren().addAll(heading, sub);
-
-        for (java.util.Map.Entry<String, List<LlmResult>> entry : byVersion.entrySet()) {
-            String version = entry.getKey();
-            VersionMetrics m = computeVersionMetrics(entry.getValue(), reviewMap);
-            ConfusionMatrix cm = computeVersionMatrix(entry.getValue(), reviewMap);
-
-            VBox versionBlock = new VBox(12);
-
-            Label versionLbl = new Label(version + "  (" + m.total() + " findings triaged)");
-            versionLbl.setStyle("-fx-font-size: 13px; -fx-font-weight: bold; -fx-text-fill: " + BLUE + ";");
-
-            HBox cards = new HBox(16);
-            cards.getChildren().addAll(
-                metricCard("TP Recall",
-                    pct(m.tpRecall()),
-                    GREEN,
-                    m.tpTp() + " / " + m.tpTotal() + " real vulnerabilities caught",
-                    m.tpRecall() >= 0.7),
-                metricCard("FP Agreement",
-                    pct(m.fpAgreement()),
-                    AMBER,
-                    m.fpFp() + " / " + m.fpTotal() + " false positives agreed",
-                    m.fpAgreement() >= 0.5),
-                metricCard("TP Precision",
-                    pct(m.tpPrecision()),
-                    AMBER,
-                    m.tpTp() + " / " + m.predTp() + " TP predictions correct",
-                    m.tpPrecision() >= 0.2)
-            );
-            cards.getChildren().forEach(n -> HBox.setHgrow(n, Priority.ALWAYS));
-
-            Label matrixSub = new Label("Confusion matrix  ·  Rows = manual verdict  ·  Columns = LLM verdict");
-            matrixSub.setStyle("-fx-font-size: 11px; -fx-text-fill: " + MUTED + "; -fx-font-style: italic;");
-
-            VBox matrixCard = new VBox(4);
-            matrixCard.getChildren().addAll(matrixSub, buildMatrixGrid(cm));
-            matrixCard.setMaxWidth(600);
-
-            versionBlock.getChildren().addAll(versionLbl, cards, matrixCard);
-            versionArea.getChildren().add(versionBlock);
-        }
-    }
-
-    // ── Total evaluation ───────────────────────────────────────────────────
-
-    private void renderTotalEvaluation() {
-        totalArea.getChildren().clear();
-
-        List<LlmResult> allLlm = ctx.llmRepo().findAll();
-        if (allLlm.isEmpty()) return;
-
-        java.util.Map<Long, ManualReview> reviewMap = ctx.reviewRepo().findAll().stream()
-            .collect(java.util.stream.Collectors.toMap(
-                ManualReview::getFindingId, r -> r, (a, b) -> b));
-
-        Label heading = new Label("Total Evaluation by Model");
-        heading.setStyle("-fx-font-size: 15px; -fx-font-weight: bold; -fx-text-fill: " + TEXT + ";");
-        Label sub = new Label(
-            "One block per model, all of its prompt versions combined (latest result per finding). "
-            + "Models are never mixed together.");
-        sub.setStyle("-fx-font-size: 11px; -fx-text-fill: " + MUTED + "; -fx-font-style: italic;");
-        sub.setWrapText(true);
-        totalArea.getChildren().addAll(heading, sub);
-
-        java.util.Map<String, List<LlmResult>> byModel = new java.util.TreeMap<>();
-        for (LlmResult lr : allLlm) byModel.computeIfAbsent(modelOf(lr), k -> new java.util.ArrayList<>()).add(lr);
-
-        for (java.util.Map.Entry<String, List<LlmResult>> e : byModel.entrySet()) {
-            VersionMetrics m = computeVersionMetrics(e.getValue(), reviewMap);
-            Label modelLbl = new Label(e.getKey());
-            modelLbl.setStyle("-fx-font-size: 13px; -fx-font-weight: bold; -fx-text-fill: " + BLUE + ";");
-
-            HBox cards = new HBox(16);
-            cards.getChildren().addAll(
-                metricCard("TP Recall",
-                    pct(m.tpRecall()),
-                    GREEN,
-                    m.tpTp() + " / " + m.tpTotal() + " real vulnerabilities caught",
-                    m.tpRecall() >= 0.7),
-                metricCard("FP Agreement",
-                    pct(m.fpAgreement()),
-                    AMBER,
-                    m.fpFp() + " / " + m.fpTotal() + " false positives agreed",
-                    m.fpAgreement() >= 0.5),
-                metricCard("TP Precision",
-                    pct(m.tpPrecision()),
-                    AMBER,
-                    m.tpTp() + " / " + m.predTp() + " TP predictions correct",
-                    m.tpPrecision() >= 0.2),
-                metricCard("Findings Triaged",
-                    String.valueOf(m.total()),
-                    BLUE,
-                    "Unique findings this model triaged",
-                    true)
-            );
-            cards.getChildren().forEach(n -> HBox.setHgrow(n, Priority.ALWAYS));
-            totalArea.getChildren().addAll(modelLbl, cards);
-        }
-    }
-
-    // ── Scanner breakdown ──────────────────────────────────────────────────
-
-    private static final List<String> SCANNER_OPTIONS = List.of(
-        "All Scanners", "SEMGREP", "TRIVY", "GITLEAKS", "CODEQL", "SONARQUBE"
-    );
-
-    private void renderScannerBreakdown() {
-        scannerArea.getChildren().clear();
-        if (currentRunId < 0) return;
-
-        // Header row with dropdown
-        HBox header = new HBox(16);
-        header.setAlignment(Pos.CENTER_LEFT);
-        Label heading = new Label("Scanner Breakdown");
-        heading.setStyle("-fx-font-size: 15px; -fx-font-weight: bold; -fx-text-fill: " + TEXT + ";");
-        Region spacer = new Region();
-        HBox.setHgrow(spacer, Priority.ALWAYS);
-
-        ComboBox<String> picker = new ComboBox<>(FXCollections.observableArrayList(SCANNER_OPTIONS));
-        picker.setValue(selectedScanner);
-        picker.setStyle("-fx-font-size: 12px;");
-        picker.setPrefWidth(160);
-        picker.setOnAction(e -> {
-            if (picker.getValue() != null) {
-                selectedScanner = picker.getValue();
-                renderScannerBreakdown();
-            }
-        });
-        header.getChildren().addAll(heading, spacer, picker);
-
-        // All findings (across all repos) — no findAll() on repo interface, so aggregate
-        List<Finding> allFindings = ctx.repositoryRepo().findAll().stream()
-            .flatMap(r -> ctx.findingRepo().findByRepositoryId(r.getId()).stream())
-            .toList();
-
-        // Index findings by ID for fast lookup; used to skip orphaned reviews
-        java.util.Map<Long, Finding> findingById = allFindings.stream()
-            .collect(java.util.stream.Collectors.toMap(Finding::getId, f -> f));
-
-        // Deduplicate reviews by finding ID (keep last) and skip orphaned reviews
-        // (reviews whose finding was deleted from the DB inflate counts otherwise)
-        java.util.Map<Long, ManualReview> reviewMap = ctx.reviewRepo().findAll().stream()
-            .filter(mr -> findingById.containsKey(mr.getFindingId()))
-            .collect(java.util.stream.Collectors.toMap(
-                ManualReview::getFindingId, r -> r, (a, b) -> b));
-
-        // Apply scanner filter
-        List<ManualReview> reviews = reviewMap.values().stream().filter(mr -> {
-            if ("All Scanners".equals(selectedScanner)) return true;
-            Finding f = findingById.get(mr.getFindingId());
-            return f != null && f.getSource().name().equalsIgnoreCase(selectedScanner);
-        }).toList();
-
-        // Count scanner's total findings in DB
-        long totalFindings = "All Scanners".equals(selectedScanner)
-            ? allFindings.size()
-            : allFindings.stream()
-                .filter(f -> f.getSource().name().equalsIgnoreCase(selectedScanner)).count();
-
-        long manualTP  = reviews.stream().filter(r -> r.getVerdict() == Verdict.TP).count();
-        long manualFP  = reviews.stream().filter(r -> r.getVerdict() == Verdict.FP).count();
-        long manualRev = reviews.stream().filter(r -> r.getVerdict() == Verdict.REVIEW).count();
-        long reviewed  = reviews.size();
-
-        // LLM results scoped to the selected run
-        java.util.function.Predicate<LlmResult> modelFilter = runModelFilter();
-        java.util.Map<Long, LlmResult> llmByFinding = new java.util.HashMap<>();
-        for (LlmResult lr : ctx.llmRepo().findByEvaluationRunId(currentRunId)) {
-            if (modelFilter != null && !modelFilter.test(lr)) continue;
-            llmByFinding.merge(lr.getFindingId(), lr, (a, b) -> a.getId() > b.getId() ? a : b);
-        }
-
-        List<LlmResult> llmForScanner = reviews.stream()
-            .map(mr -> llmByFinding.get(mr.getFindingId()))
-            .filter(l -> l != null)
-            .toList();
-
-        long llmTP  = llmForScanner.stream().filter(l -> l.getLlmVerdict() == Verdict.TP).count();
-        long llmFP  = llmForScanner.stream().filter(l -> l.getLlmVerdict() == Verdict.FP).count();
-        long llmRev = llmForScanner.stream().filter(l -> l.getLlmVerdict() == Verdict.REVIEW).count();
-
-        // Agreement: LLM verdict matches manual verdict
-        long agreed = reviews.stream().filter(mr -> {
-            LlmResult llm = llmByFinding.get(mr.getFindingId());
-            return llm != null && llm.getLlmVerdict() == mr.getVerdict();
-        }).count();
-        String agreementPct = reviewed > 0
-            ? String.format("%.1f%%", (double) agreed / reviewed * 100) : "—";
-
-        // Per model + prompt version LLM triaged counts (across all runs, scanner-filtered, deduplicated per finding)
-        List<LlmResult> allLlmAll = ctx.llmRepo().findAll();
-        java.util.Map<String, java.util.Set<Long>> versionFindingIds = new java.util.LinkedHashMap<>();
-        for (LlmResult lr : allLlmAll) {
-            Finding f = findingById.get(lr.getFindingId());
-            if (!"All Scanners".equals(selectedScanner)
-                    && (f == null || !f.getSource().name().equalsIgnoreCase(selectedScanner))) continue;
-            versionFindingIds.computeIfAbsent(voterKey(lr), k -> new java.util.HashSet<>()).add(lr.getFindingId());
-        }
-
-        // Summary stat cards: three fixed cards, equal width
-        HBox summaryCards = new HBox(16);
-        summaryCards.getChildren().addAll(
-            breakdownCard("Total Findings",    String.valueOf(totalFindings), BLUE,  "From this scanner in database"),
-            breakdownCard("Manually Reviewed", String.valueOf(reviewed),      GREEN, "Findings with TP/FP/REVIEW verdict"),
-            breakdownCard("LLM Agreement", agreementPct, reviewed > 0 ? PURPLE : MUTED, "LLM matched manual verdict")
-        );
-        summaryCards.getChildren().forEach(n -> {
-            ((Region) n).setPrefWidth(0);
-            ((Region) n).setMaxWidth(Double.MAX_VALUE);
-            HBox.setHgrow(n, Priority.ALWAYS);
-        });
-
-        // Triaged counts per model + prompt version: one list, so long model names get a full line
-        VBox triagedCard = new VBox(8);
-        triagedCard.setPadding(new Insets(16, 20, 16, 20));
-        triagedCard.setStyle("-fx-background-color: " + CARD + "; -fx-background-radius: 10; "
-            + "-fx-effect: dropshadow(gaussian, rgba(0,0,0,0.05), 8, 0, 0, 2);");
-        Label triagedTitle = new Label("LLM Triaged  ·  findings processed by each model and prompt version");
-        triagedTitle.setStyle("-fx-font-size: 11px; -fx-font-weight: bold; -fx-text-fill: " + MUTED + ";");
-        GridPane triagedGrid = new GridPane();
-        triagedGrid.setHgap(24);
-        triagedGrid.setVgap(6);
-        ColumnConstraints nameCol = new ColumnConstraints();
-        nameCol.setHgrow(Priority.ALWAYS);
-        ColumnConstraints countCol = new ColumnConstraints();
-        countCol.setHalignment(javafx.geometry.HPos.RIGHT);
-        triagedGrid.getColumnConstraints().addAll(nameCol, countCol);
-        int tr = 0;
-        for (java.util.Map.Entry<String, java.util.Set<Long>> vEntry : new java.util.TreeMap<>(versionFindingIds).entrySet()) {
-            Label name = new Label(vEntry.getKey());
-            name.setStyle("-fx-font-size: 12px; -fx-text-fill: " + TEXT + ";");
-            name.setTooltip(new Tooltip(vEntry.getKey()));
-            Label count = new Label(String.valueOf(vEntry.getValue().size()));
-            count.setStyle("-fx-font-size: 14px; -fx-font-weight: bold; -fx-text-fill: " + AMBER + "; "
-                + "-fx-font-family: 'Courier New';");
-            triagedGrid.add(name, 0, tr);
-            triagedGrid.add(count, 1, tr);
-            tr++;
-        }
-        if (tr == 0) {
-            Label none = new Label("No LLM results yet.");
-            none.setStyle("-fx-font-size: 12px; -fx-text-fill: " + MUTED + ";");
-            triagedGrid.add(none, 0, 0);
-        }
-        triagedCard.getChildren().addAll(triagedTitle, triagedGrid);
-
-        // Side-by-side Manual vs LLM verdict distribution
-        HBox distributions = new HBox(16);
-        distributions.getChildren().addAll(
-            verdictDistCard("Manual Review Verdicts", manualTP, manualFP, manualRev, reviewed),
-            verdictDistCard("LLM Triage Verdicts",    llmTP,    llmFP,    llmRev,    llmForScanner.size())
-        );
-        distributions.getChildren().forEach(n -> HBox.setHgrow(n, Priority.ALWAYS));
-
-        scannerArea.getChildren().addAll(header, summaryCards, triagedCard, distributions);
-    }
-
-    private VBox verdictDistCard(String title, long tp, long fp, long review, long total) {
-        VBox card = new VBox(12);
-        card.setPadding(new Insets(18, 20, 18, 20));
-        card.setStyle("-fx-background-color: " + CARD + "; -fx-background-radius: 10; "
-            + "-fx-effect: dropshadow(gaussian, rgba(0,0,0,0.05), 8, 0, 0, 2);");
-
-        Label titleLbl = new Label(title);
-        titleLbl.setStyle("-fx-font-size: 13px; -fx-font-weight: bold; -fx-text-fill: " + TEXT + ";");
-        card.getChildren().add(titleLbl);
-
-        record VerdictRow(String label, long count, String color) {}
-        List<VerdictRow> rows = List.of(
-            new VerdictRow("True Positive (TP)",  tp,     RED),
-            new VerdictRow("False Positive (FP)", fp,     GREEN),
-            new VerdictRow("Needs Review",        review, AMBER)
-        );
-
-        for (VerdictRow row : rows) {
-            HBox rowBox = new HBox(10);
-            rowBox.setAlignment(Pos.CENTER_LEFT);
-
-            Label nameLbl = new Label(row.label());
-            nameLbl.setStyle("-fx-font-size: 12px; -fx-text-fill: " + TEXT + ";");
-            nameLbl.setMinWidth(160);
-
-            double pct = total > 0 ? (double) row.count() / total : 0;
-            javafx.scene.control.ProgressBar bar = new javafx.scene.control.ProgressBar(pct);
-            bar.setPrefWidth(Double.MAX_VALUE);
-            bar.setPrefHeight(14);
-            bar.setStyle("-fx-accent: " + row.color() + ";");
-            HBox.setHgrow(bar, Priority.ALWAYS);
-
-            Label cntLbl = new Label(row.count() + (total > 0 ? "  (" + String.format("%.0f%%", pct * 100) + ")" : ""));
-            cntLbl.setStyle("-fx-font-size: 11px; -fx-text-fill: " + MUTED + "; -fx-min-width: 70;");
-
-            rowBox.getChildren().addAll(nameLbl, bar, cntLbl);
-            card.getChildren().add(rowBox);
-        }
-        return card;
-    }
-
-    private VBox breakdownCard(String label, String value, String color, String sub) {
-        VBox card = new VBox(6);
-        card.setPadding(new Insets(16, 20, 16, 20));
-        card.setStyle("-fx-background-color: " + CARD + "; -fx-background-radius: 10; "
-            + "-fx-effect: dropshadow(gaussian, rgba(0,0,0,0.05), 8, 0, 0, 2);");
-
-        Rectangle bar = new Rectangle(28, 3);
-        bar.setFill(Color.web(color));
-        bar.setArcWidth(3); bar.setArcHeight(3);
-
-        Label valLbl = new Label(value);
-        valLbl.setStyle("-fx-font-size: 28px; -fx-font-weight: bold; "
-            + "-fx-text-fill: " + color + "; -fx-font-family: 'Courier New';");
-
-        Label nameLbl = new Label(label);
-        nameLbl.setStyle("-fx-font-size: 11px; -fx-font-weight: bold; -fx-text-fill: " + MUTED + ";");
-
-        Label subLbl = new Label(sub);
-        subLbl.setStyle("-fx-font-size: 10px; -fx-text-fill: #9CA3AF;");
-        subLbl.setWrapText(true);
-
-        card.getChildren().addAll(bar, valLbl, nameLbl, subLbl);
-        return card;
-    }
-
-    private Label sectionLabel(String text) {
-        Label l = new Label(text);
         l.setStyle("-fx-font-size: 12px; -fx-font-weight: bold; -fx-text-fill: " + TEXT + ";");
         return l;
     }
 
-    private TextArea textArea(String content, double prefHeight) {
-        TextArea ta = new TextArea(content != null ? content : "");
-        ta.setEditable(false);
-        ta.setWrapText(true);
-        ta.setPrefHeight(prefHeight);
-        ta.setStyle("-fx-font-size: 12px; -fx-background-color: " + SURFACE + ";");
-        return ta;
+    private VBox verdictDistCard(String title, long tp, long fp, long review, long total) {
+        VBox card = new VBox(10);
+        card.setPadding(new Insets(16, 20, 16, 20));
+        card.setStyle(cardStyle());
+        Label titleLbl = new Label(title);
+        titleLbl.setStyle("-fx-font-size: 12px; -fx-font-weight: bold; -fx-text-fill: " + TEXT + ";");
+        card.getChildren().add(titleLbl);
+
+        String[] labels = {"True positive (TP)", "False positive (FP)", "Needs review"};
+        long[] counts = {tp, fp, review};
+        String[] colors = {RED, GREEN, AMBER};
+        for (int i = 0; i < 3; i++) {
+            Label nameLbl = new Label(labels[i]);
+            nameLbl.setStyle("-fx-font-size: 12px; -fx-text-fill: " + TEXT + ";");
+            nameLbl.setMinWidth(130);
+            double p = total > 0 ? (double) counts[i] / total : 0;
+            ProgressBar bar = new ProgressBar(p);
+            bar.setMaxWidth(Double.MAX_VALUE);
+            bar.setPrefHeight(12);
+            bar.setStyle("-fx-accent: " + colors[i] + ";");
+            HBox.setHgrow(bar, Priority.ALWAYS);
+            Label cnt = new Label(counts[i] + (total > 0 ? "  (" + String.format("%.0f%%", p * 100) + ")" : ""));
+            cnt.setMinWidth(78);
+            cnt.setStyle("-fx-font-size: 11px; -fx-text-fill: " + MUTED + ";");
+            HBox r = new HBox(10, nameLbl, bar, cnt);
+            r.setAlignment(Pos.CENTER_LEFT);
+            card.getChildren().add(r);
+        }
+        return card;
+    }
+
+    // ── Per-scanner (collapsed) ────────────────────────────────────────────
+
+    private TitledPane scannerPane(Row row) {
+        Map<Long, Finding> byId = findings.stream().collect(Collectors.toMap(Finding::getId, f -> f, (a, b) -> a));
+        Map<Long, ManualReview> reviews = ctx.reviewRepo().findAll().stream()
+            .filter(mr -> byId.containsKey(mr.getFindingId()))
+            .collect(Collectors.toMap(ManualReview::getFindingId, r -> r, (a, b) -> b));
+
+        Map<String, List<Verdict[]>> pairs = new TreeMap<>();
+        for (LlmResult lr : row.latest().values()) {
+            ManualReview mr = reviews.get(lr.getFindingId());
+            Finding f = byId.get(lr.getFindingId());
+            if (mr == null || f == null) continue;
+            pairs.computeIfAbsent(f.getSource().name(), k -> new ArrayList<>())
+                 .add(new Verdict[]{mr.getVerdict(), lr.getLlmVerdict()});
+        }
+
+        GridPane g = new GridPane();
+        g.setHgap(28); g.setVgap(8);
+        g.setPadding(new Insets(12, 8, 8, 8));
+        String[] heads = {"Scanner", "Compared", "TP recall", "TP precision", "FP agreement", "Accuracy"};
+        for (int i = 0; i < heads.length; i++) {
+            Label h = new Label(heads[i]);
+            h.setStyle("-fx-font-size: 11px; -fx-font-weight: bold; -fx-text-fill: " + MUTED + ";");
+            g.add(h, i, 0);
+        }
+        int r = 1;
+        for (Map.Entry<String, List<Verdict[]>> e : pairs.entrySet()) {
+            ClassificationMetrics sm = ClassificationMetrics.of(
+                e.getValue().stream().map(p -> p[0]).toList(),
+                e.getValue().stream().map(p -> p[1]).toList());
+            String[] vals = {e.getKey(), String.valueOf(sm.n()),
+                pctOrDash(sm.recall(Verdict.TP)),
+                sm.predictedCount(Verdict.TP) == 0 ? "—" : pctOrDash(sm.precision(Verdict.TP)),
+                pctOrDash(sm.recall(Verdict.FP)), pctOrDash(sm.accuracy())};
+            for (int i = 0; i < vals.length; i++) {
+                Label v = new Label(vals[i]);
+                v.setStyle("-fx-font-size: 12px; -fx-text-fill: " + TEXT + ";"
+                    + (i == 0 ? " -fx-font-weight: bold;" : " -fx-font-family: 'Courier New';"));
+                g.add(v, i, r);
+            }
+            r++;
+        }
+        if (pairs.isEmpty()) {
+            g.add(new Label("No reviewed findings for this row."), 0, 1);
+        }
+
+        TitledPane pane = new TitledPane("Results by scanner (for the selected row)", g);
+        pane.setExpanded(false);
+        pane.setStyle("-fx-font-size: 12px;");
+        return pane;
+    }
+
+    private static String pctOrDash(double v) {
+        return Double.isNaN(v) ? "—" : String.format("%.1f%%", v * 100);
     }
 
     // ── Export ─────────────────────────────────────────────────────────────
 
-    private void exportJson() {
+    /** Result filter for the row selected in the table, so exports match what is on screen. */
+    private java.util.function.Predicate<LlmResult> selectedModelFilter() {
+        if (selectedRow == null) return null;
+        String key = selectedRow.key();
+        return r -> key.equals(voterKey(r));
+    }
+
+    private RunItem requireRealRun() {
         RunItem selected = runSelector.getValue();
-        if (selected == null) { statusLabel.setText("Select a run first."); return; }
+        if (selected == null || selected.isAll()) {
+            statusLabel.setText("Pick a single run (not \"All runs\") for this action.");
+            return null;
+        }
+        return selected;
+    }
+
+    private void exportJson() {
+        RunItem selected = requireRealRun();
+        if (selected == null) return;
 
         FileChooser fc = new FileChooser();
         fc.setTitle("Save JSON Export");
@@ -1013,7 +650,7 @@ public class EvaluationView {
         if (file != null) {
             EvaluationReport report = calculator.compute(
                 selected.run.getId(), ctx.llmRepo(), ctx.reviewRepo(), ctx.evalRepo(),
-                validFindingIds());
+                validFindingIds(), selectedModelFilter());
             try {
                 new JsonExporter().export(report, file.getAbsolutePath());
                 statusLabel.setText("Exported JSON to: " + file.getAbsolutePath());
@@ -1024,8 +661,8 @@ public class EvaluationView {
     }
 
     private void exportCsv() {
-        RunItem selected = runSelector.getValue();
-        if (selected == null) { statusLabel.setText("Select a run first."); return; }
+        RunItem selected = requireRealRun();
+        if (selected == null) return;
 
         FileChooser fc = new FileChooser();
         fc.setTitle("Save CSV Export");
@@ -1046,8 +683,8 @@ public class EvaluationView {
     }
 
     private void exportHtmlReport() {
-        RunItem selected = runSelector.getValue();
-        if (selected == null) { statusLabel.setText("Select a run first."); return; }
+        RunItem selected = requireRealRun();
+        if (selected == null) return;
 
         FileChooser fc = new FileChooser();
         fc.setTitle("Save HTML Report");
@@ -1056,27 +693,21 @@ public class EvaluationView {
         File file = fc.showSaveDialog(null);
         if (file == null) return;
 
-        // Gather all findings across all repos
-        java.util.Set<Long> validIds = validFindingIds();
-        List<Finding> allFindings = ctx.repositoryRepo().findAll().stream()
-            .flatMap(r -> ctx.findingRepo().findByRepositoryId(r.getId()).stream())
-            .toList();
+        Set<Long> validIds = validFindingIds();
+        List<Finding> allFindings = findings;
 
-        // Build review map (deduplicated, orphans excluded)
-        java.util.Map<Long, ManualReview> reviewMap = ctx.reviewRepo().findAll().stream()
+        Map<Long, ManualReview> reviewMap = ctx.reviewRepo().findAll().stream()
             .filter(mr -> validIds.contains(mr.getFindingId()))
-            .collect(java.util.stream.Collectors.toMap(
-                ManualReview::getFindingId, r -> r, (a, b) -> b));
+            .collect(Collectors.toMap(ManualReview::getFindingId, r -> r, (a, b) -> b));
 
-        // Build LLM result map (orphans excluded)
-        java.util.Map<Long, LlmResult> llmMap = allFindings.stream()
+        Map<Long, LlmResult> llmMap = allFindings.stream()
             .map(f -> ctx.llmRepo().findByFindingId(f.getId()))
             .filter(Optional::isPresent)
             .map(Optional::get)
-            .collect(java.util.stream.Collectors.toMap(LlmResult::getFindingId, l -> l, (a, b) -> b));
+            .collect(Collectors.toMap(LlmResult::getFindingId, l -> l, (a, b) -> b));
 
         EvaluationReport report = calculator.compute(
-            selected.run.getId(), ctx.llmRepo(), ctx.reviewRepo(), ctx.evalRepo(), validIds, runModelFilter());
+            selected.run.getId(), ctx.llmRepo(), ctx.reviewRepo(), ctx.evalRepo(), validIds, selectedModelFilter());
 
         try {
             new HtmlReportExporter().export(
@@ -1092,11 +723,8 @@ public class EvaluationView {
     // ── Delete ─────────────────────────────────────────────────────────────
 
     private void deleteSelectedRun() {
-        RunItem selected = runSelector.getValue();
-        if (selected == null) {
-            statusLabel.setText("Select a run to delete.");
-            return;
-        }
+        RunItem selected = requireRealRun();
+        if (selected == null) return;
 
         Alert confirm = new Alert(Alert.AlertType.WARNING);
         confirm.setTitle("Delete Evaluation Run");
@@ -1112,7 +740,7 @@ public class EvaluationView {
         confirm.showAndWait().ifPresent(response -> {
             if (response.getButtonData() == ButtonBar.ButtonData.OK_DONE) {
                 ctx.evalRepo().deleteById(selected.run.getId());
-                metricsArea.getChildren().clear();
+                selectedRow = null;
                 loadRuns();
                 statusLabel.setText("Deleted \"" + selected.run.getName() + "\".");
             }
@@ -1121,8 +749,10 @@ public class EvaluationView {
 
     // ── Helpers ────────────────────────────────────────────────────────────
 
-    private String pct(double v) {
-        return String.format("%.2f%%", v * 100);
+    /** Thin border instead of a blurred drop shadow: shadows made scrolling stutter on busy screens. */
+    private static String cardStyle() {
+        return "-fx-background-color: " + CARD + "; -fx-background-radius: 10; "
+            + "-fx-border-color: " + BORDER + "; -fx-border-radius: 10; -fx-border-width: 1;";
     }
 
     private String lighten(String hex) {
@@ -1133,35 +763,21 @@ public class EvaluationView {
         return NEUTRAL_BG;
     }
 
-    private Button primaryBtn(String text) {
-        Button b = new Button(text);
-        b.setStyle("-fx-background-color: " + BLUE + "; -fx-text-fill: white; "
-            + "-fx-background-radius: 6; -fx-font-size: 12px; -fx-padding: 7 16;");
-        return b;
-    }
-
-    private Button secondaryBtn(String text) {
-        Button b = new Button(text);
-        b.setStyle("-fx-background-color: " + SURFACE + "; -fx-text-fill: " + DIM + "; "
-            + "-fx-background-radius: 6; -fx-font-size: 12px; -fx-padding: 7 14; "
-            + "-fx-border-color: " + BORDER + "; -fx-border-radius: 6;");
-        return b;
-    }
-
-    private Button deleteBtn(String text) {
-        Button b = new Button(text);
-        b.setStyle("-fx-background-color: " + RED_LIGHT_BG + "; -fx-text-fill: " + RED + "; "
-            + "-fx-background-radius: 6; -fx-font-size: 12px; -fx-padding: 7 14; "
-            + "-fx-border-color: " + RED_BORDER + "; -fx-border-radius: 6;");
-        return b;
-    }
-
     // ── Inner types ────────────────────────────────────────────────────────
 
-    private static class RunItem {
-        final EvaluationRun run;
-        RunItem(EvaluationRun run) { this.run = run; }
-        @Override public String toString() { return run.getName(); }
-    }
+    private static final DateTimeFormatter WHEN = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
 
+    /** A run in the selector; {@code run == null} is the "All runs" entry. */
+    private static final class RunItem {
+        final EvaluationRun run;
+        private final long models;
+        RunItem(EvaluationRun run, long models) { this.run = run; this.models = models; }
+        static RunItem all() { return new RunItem(null, 0); }
+        boolean isAll() { return run == null; }
+        @Override public String toString() {
+            if (run == null) return "All runs (compare every model)";
+            String when = run.getCreatedAt() == null ? "" : "  ·  " + run.getCreatedAt().format(WHEN);
+            return run.getName() + when + "  ·  " + models + (models == 1 ? " model" : " models");
+        }
+    }
 }

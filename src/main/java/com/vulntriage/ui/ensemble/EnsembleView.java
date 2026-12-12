@@ -926,7 +926,9 @@ public class EnsembleView {
         VBox card = new VBox(12);
         card.setPadding(new Insets(18, 20, 18, 20));
         card.setStyle("-fx-background-color: " + CARD + "; -fx-background-radius: 10; "
-            + "-fx-effect: dropshadow(gaussian, rgba(0,0,0,0.05), 8, 0, 0, 2);");
+            // A thin border instead of a blurred drop shadow: ~26 shadowed cards made scrolling
+            // stutter (p95 frame 117 ms vs 14 ms without them).
+            + "-fx-border-color: rgba(0,0,0,0.08); -fx-border-radius: 10; -fx-border-width: 1;");
         return card;
     }
 

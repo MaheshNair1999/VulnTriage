@@ -159,7 +159,13 @@ public class ReviewView {
     // ── Body ───────────────────────────────────────────────────────────────
 
     private SplitPane buildBody() {
-        SplitPane split = new SplitPane(buildFindingPanel(), buildVerdictPanel());
+        // The finding panel scrolls instead of squeezing its children: with several LLM
+        // assessments the code snippet used to shrink to a sliver.
+        ScrollPane findingScroll = new ScrollPane(buildFindingPanel());
+        findingScroll.setFitToWidth(true);
+        findingScroll.setStyle("-fx-background-color: " + BG + "; -fx-background: " + BG
+            + "; -fx-border-color: transparent;");
+        SplitPane split = new SplitPane(findingScroll, buildVerdictPanel());
         split.setDividerPositions(0.65);
         VBox.setVgrow(split, Priority.ALWAYS);
         split.setStyle("-fx-background-color: " + BG + ";");
@@ -224,6 +230,8 @@ public class ReviewView {
         codeArea = new TextArea();
         codeArea.setEditable(false);
         codeArea.setPrefRowCount(12);
+        codeArea.setMinHeight(230);   // never shrink below this, however many assessments follow
+        codeArea.setPrefHeight(230);
         codeArea.getStyleClass().add("code-snippet");
         codeArea.setStyle(
             "-fx-font-family: '" + MONO + "'; -fx-font-size: 12px; "
